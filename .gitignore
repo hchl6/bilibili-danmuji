@@ -8,6 +8,13 @@ node_modules/
 save/
 *.log
 log*.txt
+# 中文自检.bat 生成的报告：含本机绝对路径/用户名，属于"自己看可以、发出去不行"
+中文自检报告*.txt
 
 # 编译产物（源码在 launcher/，完整 exe 走 Release 分发）
 Bili Danmu Bot.exe
+
+# Python 字节码缓存（player.py / tts.py 每次运行必然重建，不纳入版本管理）
+__pycache__/
+*.pyc
+*.pyo

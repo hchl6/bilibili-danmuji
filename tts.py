@@ -3,6 +3,14 @@
 import sys, asyncio, io, json, os
 import edge_tts, soundfile as sf
 
+# stderr 强制 UTF-8（2026-10-27）：Windows 管道下默认按 locale(cp936/GBK) 输出，
+# server.js 按 UTF-8 读 → 报错里的路径变成 `D:\��Ļ��\bilibili-danmuji\tts.py` 这种乱码，
+# 远程排查时连错误信息都读不懂。
+try:
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
 # 音色表单一数据源：voices.json（与本脚本同目录，lib/edge-tts.js / 前端 /api/voices 三方同源）
 # 读取失败兜底仅晓晓，防 voices.json 缺失时合成全瘫
 def _load_voices():

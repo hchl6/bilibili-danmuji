@@ -9,7 +9,17 @@ const WebSocket = require('ws');
 const QRCode = require('qrcode');
 const { BiliDanmaku, resolveRoom, getDanmuInfo, encodePacket, fetchRoomStats } = require('./lib/bilibili');
 const edge = require('./lib/edge-tts');
+const azure = require('./lib/azure-tts');
 const sapi = require('./lib/sapi');
+const { MusicService } = require('./lib/music-service');
+const { createMusicCommand } = require('./lib/music-command');
+// 在线音源（v5.2）：搜索层 → 音源脚本宿主 → 下载校验缓存
+const { search: onlineSearch } = require('./lib/music-search');
+const { LxHost } = require('./lib/lx-host');
+const { OnlineMusic } = require('./lib/online-music');
+// B 站视频音源（v5.2+）：兜底源。不走洛雪脚本，脚本全废时它照样能用
+const { BiliMusic } = require('./lib/bili-music');
+const { PANEL_OP_TYPES, wsIsLocal, panelOpAllowed: panelOpAllowedByPwd } = require('./lib/panel-auth');
 
 const PORT = process.env.PORT || 3000;
 const BILI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36';
@@ -129,7 +139,10 @@ const state = {
     voiceGuard: '',       // 大航海音色
     rate: 0,              // 语速 ±50%
     pitch: 0,             // 音调 ±50Hz
-    engine: 'edge',       // 朗读引擎：edge=微软晓晓(音质好)，sapi=系统内置(秒响稳定)
+    engine: 'edge',       // 朗读引擎：edge=微软晓晓(免费无限)，azure=Azure官方(音色48+含方言)，sapi=系统内置(离线兜底)
+    azureRegion: 'eastasia',  // Azure 区域（Key 不落盘，见 SENSITIVE_FIELDS；Key 由前端 localStorage 下发）
+    azureRateLimit: 20,       // Azure F0 免费层限流：官方 20 次/60 秒。超了自动降级 Edge（不丢弹幕）
+    azureHighValueOnly: false, // Azure 额度分级（v4.1）：true = 只有礼物/SC/上舰走 Azure，普通弹幕走 Edge（省额度），false = 全部走 Azure
     dedupWindowMs: 30000, // 防刷屏窗口（毫秒，0=不防刷屏；默认 30 秒——同一用户 N 秒内重复弹幕只读一次）
     queueCapacity: 5,     // 合成队列容量（满后新弹幕挤掉最旧的，默认 5）
     maxTextLength: 30,    // 弹幕最长字数（与前端默认一致；B站直播弹幕上限30字）
@@ -145,12 +158,74 @@ const state = {
     danmakuColor: '#ffffff',    // 弹幕文字颜色（固定色；danmakuRandomColor 开时忽略）
     danmakuRandomColor: false,  // 随机颜色弹幕：每条弹幕随机一个颜色（覆盖固定色）
     danmakuFont: 'Microsoft YaHei',  // 弹幕字体（宋体/黑体/微软雅黑等系统字体）
+    // ---- 点歌机（P1）----
+    musicEnabled: false,       // 音乐播放总开关（关掉时音乐进程不接收 PLAY，也不压弹幕音量）
+    musicVolume: 80,           // 音乐主音量 0-100
+    musicDuckLevel: 4,         // 【已弃用 v5.0】闪避等级改由 lib/music-service.js 的 DEFAULT_DUCK(4) 固定，本字段仅存档兼容
+    musicUserCooldown: 120,    // 同一观众两次点歌间隔（秒）
+    musicUserMax: 1,           // 同一观众同时最多排几首（★含正在播的那首★；可设 1-10）
+    musicQueueMax: 20,         // 点歌队列总容量（少爷 2026-11-13 定：总池子上限 20 首）
+    musicTrackCooldown: 0,     // 同一首歌重复点冷却（分钟，0=不限制）
+    musicBlockTitles: [],      // 歌曲黑名单（关键词）
+    musicBlockArtists: [],     // 歌手黑名单
+    musicReadDanmaku: true,    // 【已弃用 v5.0】旧的「点歌结果语音播报」总开关，拆成下面两个细分开关
+    musicTtsOk: true,          // 提示音·成功类（点歌成功 / 切歌 / 暂停 / 音量…）
+    musicTtsFail: true,        // 提示音·失败类（没找到 / 冷却中 / 队列满 / 没权限…）
+    musicAllowSameSong: false, // 允许相同歌曲（含正在放的那首也能再点），默认关
+    // ---- 点歌来源：本地 / 在线 分开（v5.3，少爷 2026-11-27 要求）----
+    // 观众弹幕点歌先搜哪儿：
+    //   开（默认）= 先搜本地歌库，本地没命中再走在线回落（跟改造前完全一致）
+    //   关        = 跳过本地，直接走在线
+    // ★默认开是有意的★ 升级不能悄悄改变老行为；而且本地命中是同步的、零延迟零流量，
+    // 关掉等于把本来一秒都不用等的歌也拖去联网。
+    // 只影响「观众弹幕点歌」的搜索路径，不影响面板上手动搜/点本地歌库（那是主播自己操作）。
+    musicLocalEnabled: true,
+    // ---- 在线音源（v5.2，少爷 2026-11-15 定）----
+    // ★默认关★ 在线音源要联网、要跑第三方脚本，还涉及版权，不能偷偷帮少爷打开。
+    // 面板上勾开才启动（重启生效）。
+    musicOnlineEnabled: false,
+    musicOnlineQuality: '320k',   // 直播用 320k 足够；flac 省不了事还占带宽
+    // v5.4：3 → 5。洛雪暂存后 B 站是唯一源，没有兜底了，多试两条换成功率。
+    // 注意 dmOnlineFallback 里还有一道 `Math.max(5, tries)` 兜底 —— 老用户 config.json
+    // 里存着 3，光改这里的默认值对他们不生效，两处都要改。
+    musicOnlineMaxTries: 5,
+    // B 站兜底源（v5.2+）：搜B站视频的音频轨当音源。
+    // 时长筛选是刚需 —— B 站结果从 15 秒切片到整场直播录像都有，
+    // 不筛就容易点到切片。默认 100~480 秒（1分40秒 ~ 8分钟）。
+    musicBiliEnabled: true,       // 跟随 musicOnlineEnabled；单独关可以只留常规源
+    musicBiliMinSec: 100,
+    musicBiliMaxSec: 480,
+    // 优先 UP 主（v5.4.x，少爷 2026-11-30 定）：这些 UP 主的投稿在「确实是这首歌」的前提下排最前。
+    // JLRS-LeoFM 是专门发高音质音乐视频的号（470 万粉，专业录音棚试听/同期录音），
+    // 音频几乎都稳定在 192K 档，源母带质量比一般搬运好。
+    // 填法：多个用逗号/空格隔开，最多 5 个（每个都要多发一次搜索请求）。留空 = 关闭优先。
+    // ★支持星号通配★ 少爷 2026-11-30 选的：填 `JLRS*` 会把整个矩阵号都算自家
+    // （LeoFM / jayfm / 日落fm …）。只填 `JLRS-LeoFM` 就只认他一个，别的同前缀号不算。
+    musicPreferUps: 'JLRS*',
+    // 观众弹幕点歌：本地歌库没命中时自动去在线音源找（v5.2+，少爷 2026-11-24 要求）。
+    // 依赖 musicOnlineEnabled —— 在线总开关不开，这个开也没用。
+    // 默认开：少爷要的就是"弹幕能点到冷门歌"。嫌观众乱点就面板关掉，行为退回"没找到"。
+    musicDmOnlineFallback: true,
+    // 点歌权限（v5.0）：默认三个全勾 —— 保持"所有人都能点歌"的原状，想收紧自己取消
+    musicPermAdd: { admin: true, fan: true, guest: true },
+    // ---- 点歌机操作权限矩阵（v4.4，少爷 2026-11-13 定）----
+    // 切歌 / 暂停 / 清空队列 各三个身份勾选：admin=房管或主播、fan=关注了主播的粉丝、guest=其他人
+    // 默认只勾房管（最安全），面板上勾上谁谁才有权限
+    musicPermSkip: { admin: true, fan: false, guest: false },
+    musicPermPause: { admin: true, fan: false, guest: false },
+    musicPermClear: { admin: true, fan: false, guest: false },
+    // 音量口令单独一组（v4.4）：观众喊「大声点/小声点」改的是音乐音量，每次 ±10%
+    musicPermVolume: { admin: true, fan: false, guest: false },
+    // 面板操作口令：本机(127.0.0.1)访问免口令；局域网/其他设备做写操作必须带对口令。
+    // 空 = 远端一律禁止操作（安全默认，绝不默认放行）
+    musicOpPassword: '',
   },
   client: null,       // 浏览器连接
   browserGone: false, // 浏览器页面是否已关闭（关闭期间静默播报）
   danmaku: null,      // B站弹幕连接
   synthQueue: [],     // 合成队列
   synthesizing: false,
+  pumpTimer: null,    // 节流等待定时器（v4.2：只保留一个，避免每个事件都堆一个 setTimeout）
   lastSynthEnd: 0,    // 上次晓晓合成完成时间戳（连发时最小间隔节流，防 v2 端点 429）
   enterBuffer: [],    // 进场合并缓冲
   enterTimer: null,
@@ -160,13 +235,50 @@ const state = {
   fanCache: { ids: null, ts: 0 },  // 粉丝列表快照 ids=Set(uid)（"仅朗读关注"用，120s TTL 惰性刷新）
   fanRecent: new Map(),            // 关注事件叠加 uid→ts（兜底"刚关注还没进下一轮快照"的窗口，刷新成功即清空）
   roomStatsTimer: null, // 房间元数据 30 秒刷新定时器
+  // ★链路健康度统计（v3.10）★ 解决"连上了但一条弹幕都没有，到底是不对劲还是房间没人说话"
+  // 在任何过滤之前计数 —— 这是"通道确实收到东西"的唯一硬证据
+  dmStats: { danmaku: 0, total: 0, lastTs: 0, lastType: '' },
+  dmStatsTimer: null, // 健康度 5 秒推送定时器
+  dmStatsSince: 0,    // 本次连接起始时间（算"已监听 N 分钟"）
   likeCounter: 0,     // 本场新增点赞计数（ws LIKE_INFO_V3_CLICK 累计）
   sessionId: 0,       // 会话代数：每次 stopAll/换房间 +1，异步放行（仅朗读关注）落地前比对，防旧会话事件在新会话出声
 };
 
+// ---------------- 运行数据目录 ----------------
+// 所有运行时数据统一收进 save/（tmp 临时音频 + config.json 配置 + events.log 事件日志）——分享/卸载时整体排除
+// ★DM_SAVE_DIR 环境变量可覆盖（v4.4）★ 自动化测试用它把配置/日志写到临时目录。
+// 踩过的坑：一开始只改了下面那处 SAVE_DIR，却漏了这个文件里还有个**独立的** CONFIG_PATH
+// 也硬编码成 __dirname/save/config.json —— 结果测试照样把 volume=0 的静音配置写进用户真实配置。
+// 现在 CONFIG_PATH 一律从 SAVE_DIR 派生，只有这一个真相来源。
+const SAVE_DIR = process.env.DM_SAVE_DIR
+  ? path.resolve(process.env.DM_SAVE_DIR)
+  : path.join(__dirname, 'save');
+if (process.env.DM_SAVE_DIR) {
+  console.log('[config] DM_SAVE_DIR 生效，运行数据目录 =', SAVE_DIR);
+}
+
 // ---------------- 配置文件持久化（不存敏感字段，分享排除此文件 → 朋友用默认） ----------------
-const CONFIG_PATH = path.join(__dirname, 'save', 'config.json');
-const SENSITIVE_FIELDS = ['blockWords', 'cookie', 'roomId']; // 不写入 config.json（用户隐私，分享隔离）
+const CONFIG_PATH = path.join(SAVE_DIR, 'config.json');
+// azureKey 同 cookie 一样属隐私凭据：不写 config.json，由前端 localStorage 持有并通过 cfg 消息下发
+const SENSITIVE_FIELDS = ['blockWords', 'cookie', 'roomId', 'azureKey', 'musicOpPassword']; // 不写入 config.json（用户隐私，分享隔离）
+
+// ★广播黑名单跟落盘黑名单不是一个概念，别混★
+// 落盘黑名单的目的是"分享隔离"（blockWords 也不能落盘）；广播黑名单只针对真凭证。
+// blockWords / roomId 面板要靠 cfg 广播回填（applyCfg 里读 cfg.blockWords 渲染屏蔽词），
+// 一起砍会直接把屏蔽词列表清空 —— 所以只剔真凭证。
+const NO_BROADCAST_FIELDS = ['cookie', 'azureKey', 'musicOpPassword'];
+
+/**
+ * 广播给客户端的 cfg 副本：剔掉凭证字段。
+ * 口令/密钥/登录态一律不出服务端边界 —— 之前三处直接发 state.cfg 全文，
+ * 等于把面板口令、B 站 cookie、Azure Key 明文推给每一个连上来的设备（含局域网其它机器）。
+ * 这三个字段前端本来就只认本机 localStorage（applyCfg 不回写它们），剔掉不影响任何回显。
+ */
+function broadcastCfg() {
+  const out = Object.assign({}, state.cfg);
+  for (const k of NO_BROADCAST_FIELDS) delete out[k];
+  return out;
+}
 let saveCfgTimer = null;
 function loadConfig() {
   try {
@@ -184,8 +296,22 @@ function loadConfig() {
 }
 // 音色兜底（单一数据源 voices.json）：全局 voice 必须是合法音色，非法恢复首个（晓晓）；
 // 分事件音色必须是 ''(跟随默认) 或合法音色，非法拉回 ''。防历史假音色（晓辰/晓梦）残留导致合成失败落 SAPI。
+// 音色校验：非法/不存在的音色名拉回合法值，防历史假音色残留导致合成失败落 SAPI
+// ★★ 必须按当前引擎选表（v4.1 修复）★★
+// 曾经这里固定写死 edge.VOICES（只有 14 个），导致 Azure 独占的 34 个音色
+// （四川/河南/山东/广西话、吴语、粤语简体等）一选就被判非法、重置回晓晓。
+// 用户看到的现象是「方言选了没反应、选完自己又跳回去」—— 而且每次收到配置都会重置一次。
+// 教训：接新引擎时，凡是「校验音色是否存在」的地方都得跟着换表，只改 /api/voices 是不够的。
 function sanitizeVoiceConfig() {
-  const validVoices = Object.keys(edge.VOICES);
+  let validVoices;
+  if (state.cfg.engine === 'azure') {
+    validVoices = Object.keys(azure.VOICES);   // 48 个中文音色
+  } else if (state.cfg.engine === 'sapi') {
+    return;  // 系统内置无音色概念：完全跳过校验，保留用户选择（切回在线引擎时不丢）
+  } else {
+    validVoices = Object.keys(edge.VOICES);    // 14 个免费音色
+  }
+
   if (typeof state.cfg.voice !== 'string' || !validVoices.includes(state.cfg.voice)) {
     state.cfg.voice = validVoices[0] || '晓晓(女·普通话)';
   }
@@ -305,7 +431,7 @@ function logEnvironment() {
   log('runtime/python:', probe(path.join(__dirname, 'runtime', 'python', 'python.exe')));
   log('node_modules/ws:', probe(path.join(__dirname, 'node_modules', 'ws')));
   try {
-    const c = JSON.parse(fs.readFileSync(path.join(SAVE_DIR, 'config.json'), 'utf8'));
+    const c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
     const safe = { ...c };
     if (safe.cookie) safe.cookie = '(已设置 ' + String(safe.cookie).length + ' 字符)';
     if (Array.isArray(safe.blockWords)) safe.blockWords = safe.blockWords.length + ' 条';
@@ -316,8 +442,7 @@ function logEnvironment() {
 
 // ---------------- 系统播放器（晓晓WAV直出，绕开浏览器自动播放策略，免点击出声） ----------------
 const PLAYER_PY = path.join(__dirname, 'player.py');
-// 所有运行时数据统一收进 save/ 文件夹（tmp 临时音频 + config.json 配置 + events.log 事件日志）——分享/卸载时整体排除
-const SAVE_DIR = path.join(__dirname, 'save');
+// SAVE_DIR 已在文件上方定义（配置持久化那一段），这里只补派生路径
 const TMP_DIR = path.join(SAVE_DIR, 'tmp');
 const EVENTS_LOG = path.join(SAVE_DIR, 'events.log');
 let player = null;
@@ -334,11 +459,35 @@ function findPython() {
   try {
     const { spawnSync } = require('child_process');
     for (const cmd of ['python', 'py']) {
-      const r = spawnSync(cmd, ['-c', 'import sys; print(sys.executable)'], { windowsHide: true, timeout: 3000 });
-      if (r.status === 0 && r.stdout) return r.stdout.toString().trim();
+      // ★中文兼容★ -X utf8 强制 UTF-8 模式：系统 Python 装在中文路径时，print(sys.executable)
+      // 默认按 locale(cp936) 输出字节，直接 toString() 按 UTF-8 解 → 乱码路径 → spawn 必 ENOENT。
+      const r = spawnSync(cmd, ['-X', 'utf8', '-c', 'import sys; print(sys.executable)'], { windowsHide: true, timeout: 3000 });
+      if (r.status === 0 && r.stdout) {
+        const raw = r.stdout;
+        const utf8 = raw.toString('utf8');
+        if (!utf8.includes('\ufffd')) return utf8.trim();
+        // 仍含替换字符（说明还是 cp936 输出）→ 按 GBK 兜底解码
+        try { return new TextDecoder('gbk').decode(raw).trim(); } catch (e) { return utf8.trim(); }
+      }
     }
   } catch (e) { /* 忽略 */ }
   return 'python'; // 极端兜底：以上全缺时让 spawn 报错信息直白（正常包必带 runtime/python，走不到这里）
+}
+
+// ★中文兼容总开关（v3.9）★ 所有 Python 子进程统一带上这个环境变量
+// 为什么必须强制：标准中文 Windows 的 Python 默认按 locale(cp936/GBK) 编解码 stdio，
+// 而 Node 端一律按 UTF-8 读写管道。开发机若开了 Win11「UTF-8 全球语言支持」，
+// preferredencoding 就是 utf-8 —— 这类 bug 在开发机永远复现不了，只有朋友那种 cp936 机器才炸：
+//   · stdin 按 GBK 解中文路径 → 路径乱码 → os.path.isfile()=False → 任务静默丢弃（没声音）
+//   · stderr 按 GBK 输出 → Node 按 UTF-8 读 → 日志乱码，远程排查看不懂
+// PYTHONUTF8=1 让 Python 全局进入 UTF-8 模式（等价命令行 -X utf8），
+// PYTHONIOENCODING 再兜一层，PYTHONLEGACYWINDOWSFSENCODING=0 保证文件系统 API 也用 Unicode。
+function pyEnv() {
+  return Object.assign({}, process.env, {
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONLEGACYWINDOWSFSENCODING: '0',
+  });
 }
 
 function initPlayer() {
@@ -346,19 +495,32 @@ function initPlayer() {
   const py = findPython();
   log('播放器 Python:', py); // 启动时输出路径（排查"播放进程不可用"关键）
   try {
-    player = spawn(py, ['-u', PLAYER_PY], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    // env: pyEnv() 强制 UTF-8 模式——中文路径/中文设备名不再受系统 locale 影响（见 pyEnv 注释）
+    player = spawn(py, ['-u', PLAYER_PY], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: pyEnv() });
   } catch (e) {
     log('播放进程启动失败:', e.message); // 去掉 DM_DEBUG 门控——播放失败必须可见
     player = null;
     return;
   }
-  player.stdout.on('data', d => {
-    const s = d.toString().trim();
-    if (s === 'DONE') sendClient({ type: 'speakEnd' });
+  // ★v4.2 中文兼容★ 必须用 setEncoding('utf8')（内部是 StringDecoder），不能用 chunk.toString('utf8')。
+  // 原因：一个汉字在 UTF-8 里占 3 字节，管道 chunk 边界可能正好切在汉字中间 ——
+  // 两个 chunk 各自 toString('utf8') 就会各吐一个 `�`(U+FFFD)，中文设备名/日志随机变乱码。
+  // 而且这种 bug 只在数据量大、chunk 多的时候偶发，小样本测不出来（v3.9 漏的就是这层）。
+  // setEncoding 会把凑不齐的尾部字节留在解码器内部，等下一块到了拼完整再吐出。
+  player.stdout.setEncoding('utf8');
+  player.stderr.setEncoding('utf8');
+  // 同样逐行：多条 DONE 合并到达时（"DONE\nDONE"），原来的 s === 'DONE' 判定会失败 → speakEnd 漏发
+  player.stdout.on('data', chunk => {
+    String(chunk).split(/\r?\n/).forEach(line => {
+      if (line.trim() === 'DONE') { sendClient({ type: 'speakEnd' }); musicUnduck(); }
+    });
   });
-  player.stderr.on('data', d => {
-    const s = d.toString().trim();
-    if (s) log('[player]', s.slice(0, 200)); // 去掉 DM_DEBUG 门控
+  // player stderr 可能一次到达多行（管道缓冲合并）：逐行处理，避免整块 slice 把后面的行截掉。
+  player.stderr.on('data', chunk => {
+    String(chunk).split(/\r?\n/).forEach(line => {
+      const s = line.trim();
+      if (s) log('[player]', s.slice(0, 500)); // 去掉 DM_DEBUG 门控
+    });
   });
   player.on('exit', code => {
     log('播放进程退出 code=' + code + ', 5秒后重启'); // 去掉 DM_DEBUG 门控
@@ -370,6 +532,574 @@ function initPlayer() {
     player = null;
   });
   log('系统播放器已就绪'); // 去掉 DM_DEBUG 门控
+}
+
+// ---------------- 点歌机（P1）：音乐服务接线 ----------------
+// 音乐单独一个进程 + 单独一个服务类（见 lib/music-service.js），
+// 与弹幕朗读完全解耦：音乐这边出任何问题都不该影响念弹幕。
+let musicService = null;
+
+// ★★v5.1：本地点歌机锁定到「save/music」★★（少爷 2026-11-15 定）
+// 为什么锁死而不是让用户每次手填路径：
+//   歌库是主播的常用资产，路径跟着程序走才不会因为挪目录/重装/清理临时工作区而丢；
+//   而且"填路径"本身就是负担 —— 谁记得上次填的是哪个盘哪个文件夹。
+// ★为什么放在 save/ 下面而不是程序根目录★（少爷实际就把歌放这儿了，顺着他来，而且技术上更优）：
+//   1. save/ 本来就在分享包排除列表里 → 音乐天然不进分享包，不用再加一条排除规则；
+//   2. 它从 SAVE_DIR 派生 → 测试一设 DM_SAVE_DIR，歌库目录**自动跟着隔离**，
+//      不用再单独维护一个开关（跟 CONFIG_PATH 从 SAVE_DIR 派生是同一个「唯一真相来源」原则）。
+//
+// DM_MUSIC_DIR 仍可显式覆盖 —— 少数场景（比如把歌库放别的盘）用得上，测试也靠它精确定位。
+const MUSIC_DIR = process.env.DM_MUSIC_DIR
+  ? path.resolve(process.env.DM_MUSIC_DIR)
+  : path.join(SAVE_DIR, 'music');
+if (process.env.DM_MUSIC_DIR) {
+  console.log('[music] DM_MUSIC_DIR 生效，歌库目录 =', MUSIC_DIR);
+}
+
+/**
+ * 扫描锁定的 music 目录并入歌库。
+ * 目录不存在就**自动建一个空的** —— 让"歌该放哪"有个明确答案，
+ * 而不是报一句"目录不存在"让用户自己猜。
+ * @param {string} why 触发原因（写日志用：启动 / 手动重扫）
+ */
+function scanMusicDir(why) {
+  if (!musicService) return { ok: false, reason: '音乐服务未启动', added: 0, skipped: 0, total: 0, dir: MUSIC_DIR };
+  try {
+    if (!fs.existsSync(MUSIC_DIR)) {
+      fs.mkdirSync(MUSIC_DIR, { recursive: true });
+      log('[music] 已创建歌库目录: ' + MUSIC_DIR);
+    }
+  } catch (e) {
+    log('[music] 创建歌库目录失败:', e.message);
+  }
+  const r = musicService.importFolder(MUSIC_DIR);
+  const total = musicService.list().length;
+  log('[music] ' + why + '扫描歌库: 新增', r.added, '跳过', r.skipped, '共', total, '首');
+  return Object.assign({}, r, { total, dir: MUSIC_DIR });
+}
+
+function initMusicService() {
+  try {
+    musicService = new MusicService({
+      root: __dirname,
+      // ★歌库必须跟着 SAVE_DIR 走★（v5.0 修）：不传 storePath 时 MusicService 默认
+      // path.join(root,'save','music-library.json')，root 是 __dirname —— 这个路径
+      // 绕过了 DM_SAVE_DIR，测试的「清空歌库 + 导入测试曲」会直接打进用户真实歌库。
+      // 跟当初 CONFIG_PATH 硬编码是同一个坑，别再让第二处漏网。
+      storePath: path.join(SAVE_DIR, 'music-library.json'),
+      log: (...a) => log(...a),
+      pyEnv: pyEnv,
+      findPython: findPython,
+      getCfg: () => state.cfg,
+      // 带上 dir：面板要显示"歌库锁定在哪个绝对路径"，前端自己推不出来
+      onStatus: st => sendClient({ type: 'musicStatus', status: Object.assign({ dir: MUSIC_DIR }, st) }),
+    });
+    musicService.start();
+    if (state.cfg.musicEnabled) {
+      musicService.setVolume(state.cfg.musicVolume);
+      log('[music] 点歌已开启，音乐音量 ' + state.cfg.musicVolume + '%');
+    } else {
+      log('[music] 点歌未开启（面板打开开关后生效）');
+    }
+    // ★启动自动扫描锁定目录★：新歌丢进 music/ 重启即生效，不用手动点导入
+    scanMusicDir('启动');
+  } catch (e) {
+    log('[music] 初始化失败（音乐功能关闭）:', e.message);
+    musicService = null;
+  }
+}
+
+// ---------------- 在线音源（v5.2）----------------
+// 分层：music-search（搜酷我/酷狗）→ lx-host（第三方音源脚本，子进程）→ online-music（下载校验缓存）
+// ★默认关闭★ 涉及联网、第三方脚本执行、版权，不在少爷没勾的情况下自己启动。
+//
+// ★★v5.4 洛雪方案暂存（少爷 2026-11-30 定）★★
+// 点歌只留「本地歌库 + B站」两个源。洛雪那套默认不再启动，收益三样：
+//   ① 启动省 1~9 秒（原来 3 个脚本各要 1~3 秒）
+//   ② 少 3 个常驻子进程
+//   ③ 砍掉最不稳定的一环 —— 公益音源脚本寿命以小时计，说没就没
+// ★文件一个没删★ lib/lx-host.js / lx-worker.js / music-search.js / save/music-sources/ 全在。
+// 想恢复：把 LX_PAUSED 改成 false 即可 —— initOnlineMusic 会重新拉起宿主，
+// dmOnlineFallback 里的「常规源兜底」也会自动重新生效（两处都认这个开关）。
+const LX_PAUSED = true;
+
+let lxHost = null;
+let onlineMusic = null;
+let onlineReady = null;
+let biliMusic = null;
+
+/**
+ * B 站搜索参数（4 个调用点共用一份口径）。
+ * ★必须每次都从 state.cfg 现读★ 少爷在面板上改「优先UP主」后要即时生效，
+ * 不能像 minSec/maxSec 那样只在构造实例时读一次。
+ */
+function biliSearchOpts() {
+  return {
+    minSec: Number(state.cfg.musicBiliMinSec) || 100,
+    maxSec: Number(state.cfg.musicBiliMaxSec) || 480,
+    preferUps: state.cfg.musicPreferUps,
+  };
+}
+
+function initOnlineMusic() {
+  if (!state.cfg.musicOnlineEnabled) {
+    log('[online] 在线音源未开启（面板勾选后重启生效）');
+    return;
+  }
+  const srcDir = path.join(SAVE_DIR, 'music-sources');
+  const cacheDir = path.join(SAVE_DIR, 'music-cache');
+
+  // ★B 站源独立于洛雪脚本★ 它不需要任何音源脚本、不需要子进程，只要联网就能用。
+  // 这正是把它当"兜底源"的意义：哪天洛雪那批公益脚本全废（这种事一直在发生），
+  // 在线点歌仍然能用。所以它建在这里，而不是建在 lxHost 成功之后。
+  try {
+    biliMusic = new BiliMusic({
+      // ★优先用 state.lastCookie★ 那才是真正填进来的登录态（state.cfg.cookie 永远是空，
+      // 见 setCookie 那里的说明）。音源重建时会话可能已经连上了，直接把 Cookie 接过来。
+      cookie: state.lastCookie || state.cfg.cookie || '',   // 有登录态能拿更高音质档，游客也能用
+      minSec: Number(state.cfg.musicBiliMinSec) || 100,
+      maxSec: Number(state.cfg.musicBiliMaxSec) || 480,
+      preferUps: state.cfg.musicPreferUps,
+      log: (...a) => log(...a),
+    });
+    log('[online] B 站源就绪（游客态可用，时长筛选 '
+      + (Number(state.cfg.musicBiliMinSec) || 100) + '~' + (Number(state.cfg.musicBiliMaxSec) || 480) + ' 秒'
+      + (biliMusic.preferUps.length ? '，优先UP主 ' + biliMusic.preferUps.join('/') : '') + '）');
+  } catch (e) {
+    log('[online] B 站源初始化失败:', e.message);
+    biliMusic = null;
+  }
+
+  // ---- 洛雪脚本宿主（v5.4 起默认暂存）----
+  if (!LX_PAUSED) {
+    try {
+      lxHost = new LxHost({
+        dir: srcDir,
+        log: (...a) => log(...a),
+        // 脚本自己的 console 输出很吵（混淆代码会 print 一堆），只在调试模式放出来
+        debugLog: (...a) => { if (process.env.DM_DEBUG === '1') log(...a); },
+      });
+    } catch (e) {
+      log('[online] 洛雪脚本宿主初始化失败:', e.message);
+      lxHost = null;
+    }
+  } else {
+    lxHost = null;
+    log('[online] 洛雪方案已暂存 —— 点歌只走 本地歌库 + B站（恢复把 LX_PAUSED 改成 false）');
+  }
+
+  try {
+    // host 为 null 时 OnlineMusic 只会用 B 站源（resolveSong 那条洛雪链不会被调用）
+    onlineMusic = new OnlineMusic({ host: lxHost, bili: biliMusic, cacheDir, log: (...a) => log(...a) });
+    if (lxHost) {
+      // ★后台启动，别卡住服务★ 每个脚本要 1-3 秒，3 个就是 9 秒，服务不能等它
+      onlineReady = lxHost.startAll()
+        .then(r => {
+          log('[online] 音源脚本就绪 ' + r.ready + '/' + r.total + '，缓存目录 = ' + cacheDir);
+          if (r.ready === 0) log('[online] 没有可用音源脚本，在线点歌会失败（把脚本放进 ' + srcDir + '）');
+          const c = onlineMusic.cleanCache();
+          if (c.removed) log('[online] 清理过期缓存 ' + c.removed + ' 个，剩 ' + c.kept + ' 个（' + Math.round(c.bytes / 1048576) + 'MB）');
+          return r;
+        })
+        .catch(e => { log('[online] 启动异常:', e.message); return { total: 0, ready: 0 }; });
+    } else {
+      const c = onlineMusic.cleanCache();
+      if (c.removed) log('[online] 清理过期缓存 ' + c.removed + ' 个，剩 ' + c.kept + ' 个（' + Math.round(c.bytes / 1048576) + 'MB）');
+      onlineReady = Promise.resolve({ total: 0, ready: 0 });
+    }
+  } catch (e) {
+    log('[online] 在线音源初始化失败（全部关闭）:', e.message);
+    onlineMusic = null;
+  }
+}
+
+function onlineStatusPayload() {
+  if (!state.cfg.musicOnlineEnabled) return { enabled: false };
+  const cache = onlineMusic ? onlineMusic.stats() : { files: 0, bytes: 0 };
+  return {
+    enabled: true,
+    cacheDir: path.join(SAVE_DIR, 'music-cache'),
+    sourceDir: path.join(SAVE_DIR, 'music-sources'),
+    cache,
+    sources: lxHost ? lxHost.list() : [],
+    // B 站兜底源：面板要能看出它活没活（脚本全废时它是唯一还能用的）
+    bili: {
+      ok: !!biliMusic && state.cfg.musicBiliEnabled !== false,
+      minSec: Number(state.cfg.musicBiliMinSec) || 100,
+      maxSec: Number(state.cfg.musicBiliMaxSec) || 480,
+      preferUps: biliMusic ? biliMusic.preferUps : [],
+    },
+  };
+}
+
+function disposeOnlineMusic() {
+  try { if (lxHost) lxHost.dispose(); } catch (e) { /* 忽略 */ }
+  lxHost = null;
+  onlineMusic = null;
+  onlineReady = null;
+  biliMusic = null;
+}
+
+// ★缓存定时清理（v5.4.x）★
+// 原来 cleanCache() 只在「服务启动」和「面板手点清缓存」时才跑 —— 直播连开一整晚，
+// save/music-cache 会一直涨，涨到 2GB 上限也不会释放，非得等下次重启。
+// 6 小时清一次（7 天 TTL + 超 2GB 从最旧的删），只动缓存不动歌库（save/music 锁死）。
+// ★unref()★ 不阻塞进程退出 —— 少爷的"退出后不许有后台残留"铁律，定时器不能吊着进程。
+setInterval(() => {
+  if (!onlineMusic) return;
+  try {
+    const c = onlineMusic.cleanCache();
+    if (c.removed) {
+      log('[online] 定时清理缓存：删了 ' + c.removed + ' 个，留下 ' + c.kept + ' 个 / '
+        + (c.bytes / 1048576).toFixed(1) + ' MB');
+    }
+  } catch (e) { log('[online] 定时清理缓存失败:', e.message); }
+}, 6 * 3600 * 1000).unref();
+
+/** 在线点歌是异步的（搜索+下载要几秒），回来时那个 ws 可能已经关了 —— 发之前必须判活 */
+function safeWsSend(ws, obj) {
+  try {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  } catch (e) { /* 对端已断，忽略 */ }
+}
+
+function musicStatusPayload() {
+  if (!musicService) return { libraryCount: 0, playing: false, procAlive: false, current: null, queue: [], size: 0, disabled: true, dir: MUSIC_DIR };
+  return Object.assign({ dir: MUSIC_DIR }, musicService.status());
+}
+
+// 语音开始播 → 压音乐；语音播完 → 恢复（延迟在服务内部，防连续朗读时音量抖）
+function musicDuck() {
+  if (!musicService || !state.cfg.musicEnabled) return;
+  musicService.duck();
+}
+
+function musicUnduck() {
+  if (!musicService || !state.cfg.musicEnabled) return;
+  musicService.unduck();
+}
+
+// ★v5.0：音乐正在播放时，语音语速临时加快★
+// 为什么这么设计（而不是无条件给 rate 加 15）：
+//   无条件加 = 等于把面板语速滑块从 30 拉到 45，跟"提示音时音乐让路"这个需求毫无关系，
+//   还会跟少爷自己设的语速叠加，越调越离谱。
+//   这里只在「音乐真的在放」时才加，目的很明确 —— 语音说完得快一点，
+//   音乐被压到 4% 的时间就短一点，听感上"音乐几乎没被打断"。
+// 拿不到 musicService / 音乐关 / 没在播 → 原样返回，普通朗读行为完全不变。
+const MUSIC_SPEECH_RATE_BOOST = 15;   // 语速偏移量（rate 是 ±50 的百分比刻度，30→45）
+let lastRateBoostLogAt = 0;           // 日志节流：密集弹幕时每条都打会把日志刷爆
+function speechRate() {
+  const base = Number(state.cfg.rate);
+  const b = Number.isFinite(base) ? base : 0;
+  const musicPlaying = !!(musicService && state.cfg.musicEnabled && musicService.playing);
+  if (!musicPlaying) return b;
+  // 打一条带前后值的日志：不然"语速到底加没加"在端到端测试里完全不可观测
+  // （WAV 时长会被内容长度影响，不能反推语速）。节流 10 秒，够测试断言又不刷屏。
+  const now = Date.now();
+  if (now - lastRateBoostLogAt > 10000) {
+    lastRateBoostLogAt = now;
+    log('[TTS] 音乐播放中，语速加快 +' + MUSIC_SPEECH_RATE_BOOST + '：' + b + ' → ' + (b + MUSIC_SPEECH_RATE_BOOST));
+  }
+  return b + MUSIC_SPEECH_RATE_BOOST;
+}
+
+// ---------------- 观众弹幕点歌 → 在线回落（v5.2+） ----------------
+// 只在「本地歌库没命中」时被 lib/music-command.js 调用。
+// ★调用方不许 await★ 所有指令共用一条 musicCmdChain 串行链，await 一次联网下载
+// 会把后面所有观众的点歌/切歌堵住（这正是"整条异步会把普通弹幕吞掉"的同源坑）。
+//
+// ★顺序：B 站优先、常规源（洛雪）兜底★（少爷 2026-11-27 定，此前是反的）
+//   实测 B 站 554~958ms vs 洛雪 2845ms，快约 3.5 倍；而观众点的"本地没有"多半是冷门歌，
+//   正是 B 站曲库的强项。代价：B 站按视频标题匹配，冷门曲可能点到翻唱/剪辑/鬼畜版 ——
+//   少爷已知并接受这个取舍（点得快 > 点得绝对正版）。
+//   面板点歌是人工挑候选、看得到列表，那边仍是「两路并发」，不受这里影响。
+let dmFallbackBusy = false;   // 当前是否已有一次回落在跑（防风暴雨把带宽吃干）
+// ★为什么还要单独计在飞数★ 回落有总超时（见 DM_FALLBACK_BUDGET_MS），超时后
+// 我们只是放弃等结果、底层下载并不会停。只看 dmFallbackBusy 的话，超时释放锁后
+// 新人又能起一次，反复超时就会堆一串后台下载。用这个计数兜住上界。
+let dmFallbackInflight = 0;
+
+// ★总预算（v5.2 优化）★ 各层超时是叠加的：搜索 12s ＋ 洛雪取链 45s ＋ 下载 90s，
+// 试 3 条最坏能到 7 分钟。而这里曾经没有总超时 —— 一次网络抖动，dmFallbackBusy 就会
+// 挂满几分钟，期间**所有观众的点歌全被拒**「正在找上一首」。给它一个硬预算兜底。
+const DM_FALLBACK_BUDGET_MS = 25000;
+const DM_FALLBACK_MAX_INFLIGHT = 2;
+
+// 同步判"回落能不能用"。返回 false 时指令层完全退回改动前的行为（说"没找到xx这歌"），
+// 免得在线音源没开的情况下观众听到"搜索歌曲中"然后紧跟一句"在线音源没开"。
+function canOnlineFallback() {
+  return state.cfg.musicDmOnlineFallback !== false
+    && !!state.cfg.musicOnlineEnabled
+    && !!onlineMusic
+    && !!musicService;
+}
+
+/**
+ * 歌曲黑名单粗筛（下载前）。
+ * checkRules 里的黑名单是拿"找到的歌名/歌手"匹配的，那必须等搜索完；
+ * 但观众打的关键词本身就命中黑名单时，连搜带下都没必要。
+ * 只做关键词包含判断，命中就给和 checkRules 一样的提示语，行为对观众无差异、只是更快。
+ * @returns {string} 命中返回拒绝文案，没命中返回 ''
+ */
+function dmBlockedByKeyword(kw) {
+  const s = String(kw || '').toLowerCase();
+  if (!s) return '';
+  for (const w of state.cfg.musicBlockTitles || []) {
+    if (w && s.includes(String(w).toLowerCase())) return '这歌被拉黑了';
+  }
+  return '';
+}
+
+async function dmOnlineFallback(kw, ev, admin) {
+  if (state.cfg.musicDmOnlineFallback === false) return { ok: false, reason: '在线回落没开' };
+  if (!state.cfg.musicOnlineEnabled) return { ok: false, reason: '在线音源没开' };
+  if (!onlineMusic) return { ok: false, reason: '在线音源没准备好' };
+  if (!musicService) return { ok: false, reason: '音乐服务没启动' };
+  if (dmFallbackBusy) return { ok: false, reason: '正在找上一首，稍等一下再点' };
+  if (dmFallbackInflight >= DM_FALLBACK_MAX_INFLIGHT) return { ok: false, reason: '还在找歌，稍后再点' };
+
+  // ★下载前预检（P1）★ 容量 / 每人上限 / 观众冷却跟"哪首歌"无关，没理由等下载完才判。
+  // 以前观众冷却中也会把整首歌下完（5~10MB、还占着锁）再告诉他"你还在冷却"。
+  const pre = musicService.precheck(ev.uid, ev.uname, admin);
+  if (!pre.ok) {
+    log('[music] 弹幕在线点歌预检被拒（未下载）:', kw, '|', pre.reason, '| 来自', ev.uname);
+    return { ok: false, reason: pre.reason };
+  }
+  // ★黑名单粗筛（P5）★ 关键词本身命中就别搜别下
+  const blockedKw = dmBlockedByKeyword(kw);
+  if (blockedKw) {
+    log('[music] 弹幕在线点歌命中黑名单关键词（未下载）:', kw, '| 来自', ev.uname);
+    return { ok: false, reason: blockedKw };
+  }
+
+  dmFallbackBusy = true;
+  dmFallbackInflight++;
+  const token = { cancelled: false };     // 超时后置 true，杜绝"放弃之后又偷偷入队"
+  const t0 = Date.now();
+  const tries = Math.max(1, Number(state.cfg.musicOnlineMaxTries) || 5);
+  // ★v5.4★ 洛雪暂存后 B 站就是唯一源，取流失败等于这歌点不了 → **至少试 5 条**。
+  // 实测 B 站取流 130~170ms/条，多试 2 条只多等约 0.3 秒，比直接报"没找到"划算得多。
+  // 注意别被用户配置里的旧值 3 卡住 —— 那是洛雪还在时定的，现在语义变了，取两者的较大值。
+  const biliTries = LX_PAUSED ? Math.max(5, tries) : tries;
+  const quality = state.cfg.musicOnlineQuality || '320k';
+  let timer = null;
+  try {
+    const work = (async () => {
+      try {
+        let res = { ok: false, reason: '' };
+        let from = '';
+
+        // ---- 1) B 站优先 ----
+        if (biliMusic && state.cfg.musicBiliEnabled !== false) {
+          // ★先看索引：这个关键词上次点的是哪条★
+          // 命中就直接拿它算缓存 key —— 缓存命中就**完全不用搜索**。
+          // 直播间观众反复点同一首歌太常见了（所以才有防刷屏），每次重搜 400ms 起，
+          // 上游抖动时能到 25 秒。索引只影响"从哪条开始试"，不影响安全性：
+          // 缓存文件被清了，还是会走正常的取链下载流程。
+          const memo = onlineMusic.memoGet(kw, { source: 'bili' });
+          if (memo) {
+            const rm = await onlineMusic.resolveOne(memo, { quality });
+            if (rm.ok) {
+              res = rm; from = 'bili';
+              if (rm.cached) log('[music] 观众点歌命中索引：' + kw + '（跳过搜索，直接放缓存）');
+            }
+          }
+          if (!res.ok) {
+            try {
+              const bs = await biliMusic.search(kw, biliSearchOpts());
+              if (bs.ok && bs.list.length) {
+                const n = Math.min(biliTries, bs.list.length);
+                for (const item of bs.list.slice(0, n)) {
+                  if (token.cancelled) return { ok: false, reason: '找歌超时，已放弃' };
+                  const r2 = await onlineMusic.resolveOne(item, { quality });
+                  if (r2.ok) { res = r2; from = 'bili'; break; }
+                }
+                if (!res.ok) res.reason = 'B 站试了 ' + n + ' 条都没拿到';
+              } else {
+                res.reason = bs.reason || 'B 站没搜到';
+              }
+            } catch (e) {
+              res.reason = 'B 站搜索异常: ' + e.message;
+            }
+          }
+          if (res.ok && res.meta) onlineMusic.memoSet(kw, res.meta);   // 记住这次选中的版本
+          if (!res.ok) {
+            log(LX_PAUSED
+              ? '[music] 观众点歌 B 站没拿到（' + res.reason + '）| 洛雪已暂存，无兜底'
+              : '[music] 观众点歌 B 站没拿到（' + res.reason + '），回退常规源');
+          }
+        }
+
+        // ---- 2) 常规源（洛雪）兜底 —— v5.4 起默认暂停 ----
+        // 洛雪暂存后这里不跑了，B 站失败就是真失败 —— 所以上面把 B 站重试提到最少 5 条。
+        // 恢复洛雪：LX_PAUSED 改 false，这段自动重新生效。
+        if (!LX_PAUSED && !res.ok && !token.cancelled) {
+          const r3 = await onlineMusic.resolveSong(kw, { quality, maxTries: tries, log: (...a) => log(...a) });
+          res = r3.ok ? r3 : { ok: false, reason: r3.reason || '网上也没找到' };
+          if (r3.ok) from = r3.from || 'online';
+        }
+        if (!res.ok) return { ok: false, reason: res.reason || '网上也没找到' };
+        if (token.cancelled) return { ok: false, reason: '找歌超时，已放弃' };
+
+        const meta = res.meta || {};
+        const track = {
+          // id 用缓存文件名（跟面板点歌同一口径），判重才认得出是不是同一首
+          id: 'online:' + path.basename(res.file, path.extname(res.file)),
+          path: res.file,
+          title: meta.name || path.basename(res.file),
+          artist: meta.singer || '',
+          filename: path.basename(res.file),
+          ext: path.extname(res.file),
+          online: true,
+        };
+        // ★观众不豁免★ 每人上限/冷却照样生效（bypass 只给房管，跟本地点歌同口径）
+        const r = musicService.enqueueByTrack(track, { uid: ev.uid, uname: ev.uname, bypass: admin });
+        if (!r.ok) return { ok: false, reason: r.reason };
+        return {
+          ok: true, position: r.position, title: track.title, artist: track.artist,
+          from: from || 'online', ms: Date.now() - t0,
+        };
+      } finally {
+        dmFallbackInflight--;
+      }
+    })();
+
+    const budget = new Promise(resolve => {
+      timer = setTimeout(() => {
+        token.cancelled = true;   // 底层下载可能还在跑，但结果绝不能再入队
+        resolve({ ok: false, reason: '网上找歌超时了，换一首再点' });
+      }, DM_FALLBACK_BUDGET_MS);
+    });
+    const out = await Promise.race([work, budget]);
+    if (!out.ok) log('[music] 观众点歌在线回落失败:', kw, '|', out.reason, '| 来自', ev.uname, '|', Date.now() - t0, 'ms');
+    return out;
+  } catch (e) {
+    log('[music] 观众点歌在线回落异常:', e.message);
+    return { ok: false, reason: '网上找歌出错了' };
+  } finally {
+    if (timer) clearTimeout(timer);
+    dmFallbackBusy = false;
+  }
+}
+
+// ---------------- 点歌机：弹幕指令 ----------------
+// 指令识别与执行在 lib/music-command.js（纯逻辑，可脱离服务单测）；
+// 这里注入三样东西：服务实例 / 管理员判定 / 权限矩阵判定。
+const musicCommand = createMusicCommand({
+  getService: () => musicService,
+  isAdmin: isMusicAdmin,
+  canOperate: musicCanOperate,
+  getVolume: () => state.cfg.musicVolume,
+  setVolume: v => applyMusicVolume(v),
+  say: musicSay,
+  log,
+  onOnlineFallback: dmOnlineFallback,   // 本地没命中 → 去网上找（v5.2+）
+  canOnlineFallback,                    // 同步：不能回落时保持原"没找到"
+  // 同步判"这次点歌要不要先搜本地歌库"（v5.3）：关了就直接走在线
+  isLocalEnabled: () => state.cfg.musicLocalEnabled !== false,
+});
+
+// 指令反馈统一走这里：kind='music' 在 pushSpeech 里豁免字数限制
+// （反馈文案是我们生成的，不该被"弹幕最长字数"卡住，否则长歌名会被整句丢弃）
+// musicTtsOk / musicTtsFail 两个开关分两类（v5.0，少爷定的）：
+//   kind='fail' → 失败类（没找到 / 冷却中 / 队列满 / 没权限 …），受「失败提示」控制
+//   其他         → 成功类（点歌成功 / 切歌 / 暂停 / 音量 …），受「成功提示」控制
+// 两个都默认开。旧的 musicReadDanmaku 已弃用，只在下面兜底里做一次性迁移（老用户关过就继承关）。
+// 不管开关怎么关，日志一律照记 —— 别把功能关成"看不见"。
+function musicSay(text, kind) {
+  if (!text) return;
+  const on = kind === 'fail'
+    ? state.cfg.musicTtsFail !== false
+    : state.cfg.musicTtsOk !== false;
+  if (!on) return;
+  pushSpeech(text, 'music', '');
+}
+
+// 房管 or 主播本人。没登录时 myUid=0 认不出主播自己，靠房管身份兜底。
+function isMusicAdmin(ev) {
+  if (!ev) return false;
+  if (ev.isAdmin) return true;
+  const myUid = Number(state.myUid) || 0;
+  if (myUid && ev.uid && Number(ev.uid) === myUid) return true;
+  return false;
+}
+
+// 是不是"关注了主播"的粉丝：复用「仅朗读关注」那套（粉丝列表快照 + 关注事件叠加，120s TTL）
+// 拿不到主播身份（未登录 Cookie）时无法判定 → 按非粉丝处理（安全默认，绝不放行）
+function isMusicFan(ev) {
+  if (!ev || !ev.uid) return Promise.resolve(false);
+  if (!state.myUid || !state.lastCookie) return Promise.resolve(false);
+  return ensureFanFresh().then(() => {
+    const ids = state.fanCache.ids;
+    if (ids && ids.has(ev.uid)) return true;
+    const ts = state.fanRecent.get(ev.uid);
+    return !!(ts && Date.now() - ts < FAN_TTL_MS);
+  }).catch(() => false);
+}
+
+/**
+ * 权限矩阵判定：点歌 / 切歌 / 暂停 / 清空队列 / 音量 各有一套「房管 / 粉丝 / 非粉丝」勾选。
+ * @param {string} action 'add' | 'skip' | 'pause' | 'clear' | 'volume'
+ * @param {boolean} [admin] 已算好的管理员结论（避免重复算）
+ */
+function musicCanOperate(ev, action, admin) {
+  const key = {
+    add: 'musicPermAdd',
+    skip: 'musicPermSkip', pause: 'musicPermPause',
+    clear: 'musicPermClear', volume: 'musicPermVolume',
+  }[action];
+  const perm = state.cfg[key] || {};
+  const isAdminNow = admin === undefined ? isMusicAdmin(ev) : !!admin;
+  if (isAdminNow) return Promise.resolve(perm.admin !== false);
+  // 粉丝与非粉丝结论相同 → 不必去查粉丝列表（省一次 HTTP）
+  if (!!perm.fan === !!perm.guest) return Promise.resolve(!!perm.fan);
+  // ★★v5.1 修的权限放大 bug★★
+  // 老代码下面还有一行 `if (!perm.fan) return Promise.resolve(!!perm.guest);`，
+  // 本意是"粉丝那档没开就省一次 HTTP"，但它把**粉丝当成了非粉丝**：
+  // 面板设成「粉丝✗ 非粉丝✓」时，粉丝（关注了你的人）居然能切歌/清空队列，
+  // 而主播的意图明明是不给粉丝这个权力。（实测：粉丝档关 + 非粉丝档开 → 粉丝返回 true）
+  // 省 HTTP 只有在"两档结论相同"时才成立，那已经被上面那个 if 覆盖了；
+  // 两档结论不同就必须真的去问一句"这人是不是粉丝"。少查一次 HTTP 不值得换一个越权漏洞。
+  return isMusicFan(ev).then(fan => (fan ? !!perm.fan : !!perm.guest));
+}
+
+/**
+ * 应用音乐音量：改配置 → 推给播放进程 → 广播面板 → 存盘。
+ * 弹幕口令和面板输入框共用这一条路径，避免两处各写一套导致「面板显示 60 实际 40」。
+ * @returns {number} 实际生效的值（clamp 后）
+ */
+function applyMusicVolume(v) {
+  const nv = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  state.cfg.musicVolume = nv;
+  if (musicService) { try { musicService.setVolume(nv); } catch (e) { /* 忽略 */ } }
+  sendClient({ type: 'cfg', cfg: broadcastCfg() });   // 让面板的输入框/滑块跟着动
+  saveConfigDebounced();
+  return nv;
+}
+
+// ---------------- 面板操作鉴权 ----------------
+// 为什么要有这道门：server.listen(port) 没绑 host = 监听 0.0.0.0，
+// 同一局域网里任何设备都能打开面板。播放控制/歌库写操作要是没门槛，
+// 谁进来都能把你的歌切了。规则：本机(主播自己)免口令，远端必须带对口令。
+// 判定逻辑放在 lib/panel-auth.js（可单测，见 tools/test-panel-auth.js）
+function panelOpAllowed(ws, msg) {
+  return panelOpAllowedByPwd(ws, msg, state.cfg.musicOpPassword);
+}
+
+// ★指令串行执行★ 权限判定可能异步查粉丝列表（首次几百毫秒），串起来才能保证
+// 「点歌 → 取消点歌」这种连发不乱序（取消要是跑到点歌前面，观众就白取消了）。
+let musicCmdChain = Promise.resolve();
+
+// 同步识别、异步执行：
+//   返回 false = 不是点歌指令 → 调用方继续走朗读流程
+//   返回 Promise（真值）= 是指令且已受理 → 调用方直接 return（这条弹幕不朗读原文）
+function handleMusicCommand(ev, pushEvent) {
+  const m = musicCommand.match(ev);      // 同步，必须同步（见 lib/music-command.js 头部说明）
+  if (!m) return false;
+  musicCmdChain = musicCmdChain
+    .then(() => musicCommand.run(m, ev, pushEvent))
+    .catch(e => log('[music] 指令处理异常:', e.message));
+  return musicCmdChain;
 }
 
 function playWavFile(file) {
@@ -400,7 +1130,8 @@ function pushSpeech(text, kind, uname) {
   if (process.env.DM_DEBUG) log('[pushSpeech]', kind, '|', String(text).slice(0, 20), '| 队列:', state.synthQueue.length, '| 容量:', state.cfg.queueCapacity, '| 合成中:', state.synthesizing);
   // 字数超限 → 跳过不朗读（防超长弹幕卡死晓晓/刷屏）
   // 注意：kind='test' 测试语音跳过字数检查——用户把弹幕字数限制设小（如5）时点"测试"必须出声，否则误以为坏了
-  if (kind !== 'test' && text.length > state.cfg.maxTextLength) {
+  //       kind='music' 点歌反馈同理：文案是程序生成的（含歌名），被"最长字数"卡掉会表现成"点了歌没任何反应"
+  if (kind !== 'test' && kind !== 'music' && text.length > state.cfg.maxTextLength) {
     if (process.env.DM_DEBUG) log('[pushSpeech] 字数超限跳过:', text.length, '/', state.cfg.maxTextLength, '|', String(text).slice(0, 20));
     return;
   }
@@ -424,15 +1155,98 @@ function pushSpeech(text, kind, uname) {
   pumpSynth();
 }
 
+// ---------------- 引擎分派（v4.1） ----------------
+// Azure 音色和 Edge 只有 14 个重叠，降级时不能直接把 Azure 音色名丢给 Edge（Edge 里没有会直接失败），
+// 必须映射到一个 Edge 确实存在的音色，否则"降级"变成"二次失败"。
+function pickEdgeVoice(voiceKey) {
+  if (edge.VOICES[voiceKey]) return voiceKey;                  // 同名音色 Edge 也有（两边重叠的 14 个）
+  if (edge.VOICES[state.cfg.voice]) return state.cfg.voice;    // 回落到用户的全局音色
+  return '晓晓(女·普通话)';                                     // 最后兜底
+}
+
+// 高价值事件：礼物 / SC / 上舰。与 pushSpeech 里「打赏插队」用的是同一套判定，
+// 不新增概念 —— 开了分级后就是这批事件独占 Azure 额度。
+const HIGH_VALUE_KINDS = new Set(['gift', 'sc', 'guard']);
+
+// 熔断降级日志降噪：同一段冷却期内只打一次，否则密集弹幕会把日志刷爆
+let lastCircuitLogAt = 0;
+
+// 按当前引擎合成 WAV。
+// ★关键设计★ Azure 失败（限流/Key 失效/网络抖动）一律降级 Edge，绝不中断播报——
+// 弹幕姬的历史铁律是"任何一环坏掉都要有兜底"，不能因为改个音色把直播间搞哑。
+//
+// v4.1 两点新增：
+//   ① 熔断前置判断：Azure 处于冷却期时【连函数都不进】，直接走 Edge。
+//      不判断的话每条弹幕都要完整失败一次（网络故障时是 20 秒超时），队列会雪崩。
+//   ② 额度分级：开 azureHighValueOnly 后，只有礼物/SC/上舰走 Azure，普通弹幕直接 Edge。
+//      避免"额度被刷屏弹幕吃光、大佬刷火箭时反而降级成普通音"这种最尴尬的场面。
+//      例外：kind='test' 永远尝试 Azure —— 否则开了分级点"测试"听到 Edge，会以为 Azure 没生效。
+async function synthByEngine(text, voiceKey, kind) {
+  const opts = { rate: speechRate(), pitch: state.cfg.pitch };
+  if (state.cfg.engine === 'azure') {
+    const gradeOk = !state.cfg.azureHighValueOnly || HIGH_VALUE_KINDS.has(kind) || kind === 'test';
+    if (gradeOk) {
+      const cs = azure.circuitState();
+      if (!cs.open) {
+        try {
+          const wav = await azure.synthesize(text, voiceKey, opts, {
+            azureKey: state.cfg.azureKey,
+            azureRegion: state.cfg.azureRegion,
+            azureRateLimit: state.cfg.azureRateLimit,
+          });
+          state.lastEngine = 'Azure';
+          return wav;
+        } catch (e) {
+          const fb = pickEdgeVoice(voiceKey);
+          log('[TTS] Azure 不可用(' + (e.code || 'ERR') + ')→降级 Edge[' + fb + ']:', e.message.slice(0, 100));
+          state.lastEngine = 'Edge(降级)';
+          return await edge.synthesize(text, fb, opts);
+        }
+      }
+      // 冷却期：跳过 Azure 直接走 Edge（这条日志按 60s 节流，避免刷屏）
+      const now = Date.now();
+      if (now - lastCircuitLogAt > 60000) {
+        lastCircuitLogAt = now;
+        log('[TTS] Azure 冷却中(' + cs.reason + ' 剩 ' + cs.leftSec + 's)，这段时间直接走 Edge（不丢弹幕）');
+      }
+      state.lastEngine = 'Edge(冷却)';
+      return await edge.synthesize(text, pickEdgeVoice(voiceKey), opts);
+    }
+    // 开了额度分级：普通弹幕本来就不该用 Azure，不算降级
+    state.lastEngine = 'Edge(分级)';
+    return await edge.synthesize(text, pickEdgeVoice(voiceKey), opts);
+  }
+  state.lastEngine = '晓晓';
+  return await edge.synthesize(text, voiceKey, opts);
+}
+
 async function pumpSynth() {
   if (state.synthesizing) return;
   if (!state.synthQueue.length) return;
+  // ★★v4.2 修复「语音被静默吞掉」★★ 节流判断必须在 shift 之前！
+  // 原实现是「先 shift 出队 + 置 synthesizing=true」，之后才判断最小合成间隔；
+  // 一旦命中节流就 `synthesizing=false; setTimeout(pumpSynth); return;` ——
+  // 那条已经出队的语音再没人念，日志里明明显示"已入队"，却永远等不到 [TTS] 完成，全程零报错。
+  // 触发条件极其常见：上一条刚合成完，400ms 内又来一条（密集弹幕、进场+关注连发）→ 必丢。
+  // 实测（3 条同时连发）：只念第 1、3 条，第 2 条静默消失。所以判断必须前置，队列条目先留在原地。
+  const SYNTH_MIN_INTERVAL = 400; // ms，晓晓两次请求最小间隔（v2 端点限流狠，连发时拉开间隔防 429）
+  // SAPI 引擎走本地进程，不吃线上限流，不参与节流
+  if (state.cfg.engine !== 'sapi') {
+    const synthWait = SYNTH_MIN_INTERVAL - (Date.now() - state.lastSynthEnd);
+    if (synthWait > 0) {
+      // 只挂一个等待定时器：每个事件都会 pushSpeech→pumpSynth，不设防会堆出一串定时器
+      if (!state.pumpTimer) {
+        state.pumpTimer = setTimeout(() => { state.pumpTimer = null; pumpSynth(); }, synthWait);
+      }
+      return;
+    }
+  }
   state.synthesizing = true;
   const item = state.synthQueue.shift();
   // 引擎 = 系统内置(SAPI)：直接本地播，秒响稳定，不碰晓晓
   if (state.cfg.engine === 'sapi') {
     log('[TTS] SAPI引擎 直接本地播:', item.text.slice(0, 20));
-    sapi.speak(item.text, { rate: state.cfg.rate, volume: state.cfg.volume });
+    sapi.speak(item.text, { rate: speechRate(), volume: state.cfg.volume });
     sendClient({ type: 'sapi', text: item.text, engine: 'sapi' });
     state.synthesizing = false;
     sendClient({ type: 'queue', count: state.synthQueue.length }); // 队列变化同步前端
@@ -440,23 +1254,15 @@ async function pumpSynth() {
     return;
   }
   // 引擎 = 微软晓晓（默认）：晓晓合成 → 系统直出播放（不经浏览器，免点击解锁、刷新不掉线）
-  // 最小合成间隔节流：v2 端点限流狠，连发时拉开请求间隔防 429；正常弹幕间隔大不等待、不增加延迟
-  const SYNTH_MIN_INTERVAL = 400; // ms，晓晓两次请求最小间隔
-  const synthWait = SYNTH_MIN_INTERVAL - (Date.now() - state.lastSynthEnd);
-  if (synthWait > 0) {
-    state.synthesizing = false; // 释放标志，等间隔到了再 pump（不阻塞队列）
-    setTimeout(pumpSynth, synthWait);
-    return;
-  }
   const t0 = Date.now();
   try {
     // 分事件音色：该类事件配了专属音色（voiceDanmaku/voiceEnter/...）就用专属，否则跟随全局 voice
     const evVoiceKey = { danmaku: 'voiceDanmaku', enter: 'voiceEnter', gift: 'voiceGift', sc: 'voiceSC', guard: 'voiceGuard' }[item.kind];
     const itemVoice = (evVoiceKey && state.cfg[evVoiceKey]) || state.cfg.voice;
-    const wav = await edge.synthesize(item.text, itemVoice, { rate: state.cfg.rate, pitch: state.cfg.pitch });
+    const wav = await synthByEngine(item.text, itemVoice, item.kind);
     const cost = Date.now() - t0;
     if (!wav || wav.length < 200) throw new Error('音频数据异常(过小)');
-    log('[TTS] 晓晓合成完成:', item.text.slice(0, 20), cost + 'ms');
+    log('[TTS] ' + (state.lastEngine || '合成') + ' 完成:', item.text.slice(0, 20), cost + 'ms');
     // 浏览器已关 → 丢弃合成结果（不写文件不播放不发消息，wav 还在内存中无需清理）
     if (state.browserGone) {
       log('浏览器已关,合成结果丢弃:', item.text.slice(0, 20));
@@ -473,17 +1279,18 @@ async function pumpSynth() {
       const file = path.join(TMP_DIR, `tts_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.wav`);
       fs.writeFileSync(file, final);
       if (playWavFile(file)) {
-        log('晓晓合成OK→系统播放:', item.text.slice(0, 20), (final.length / 1024).toFixed(0) + 'KB', vol * 100 + '%');
+        log('合成OK→系统播放:', item.text.slice(0, 20), (final.length / 1024).toFixed(0) + 'KB', vol * 100 + '%');
+        musicDuck();   // 语音开口 → 音乐自动闪避
       } else {
         log('播放进程不可用,本地SAPI兜底念:', item.text.slice(0, 20));
         setTimeout(() => { try { fs.unlinkSync(file); } catch (e) { /* 忽略 */ } }, 1000);
-        sapi.speak(item.text, { rate: state.cfg.rate, volume: state.cfg.volume });
+        sapi.speak(item.text, { rate: speechRate(), volume: state.cfg.volume });
         sendClient({ type: 'sapi', text: item.text, engine: 'sapi' });
       }
     }
   } catch (e) {
-    log('[TTS] 晓晓合成失败(' + (Date.now() - t0) + 'ms),启用本地SAPI兜底:', e.message);
-    sapi.speak(item.text, { rate: state.cfg.rate, volume: state.cfg.volume });
+    log('[TTS] 合成失败(' + (Date.now() - t0) + 'ms),启用本地SAPI兜底:', e.message);
+    sapi.speak(item.text, { rate: speechRate(), volume: state.cfg.volume });
     sendClient({ type: 'sapi', text: item.text, engine: 'sapi' });
   } finally {
     state.lastSynthEnd = Date.now(); // 记录晓晓请求完成时间（连发节流基准，无论成败都记）
@@ -655,6 +1462,15 @@ function cleanName(name) {
     .trim();
 }
 function handleEvent(ev) {
+  // ★健康度计数（必须在所有过滤之前）★
+  // 用户最容易卡在"连上了却一条弹幕都没有"：到底是房间太冷清，还是程序坏了？
+  // 这里统计的是"协议层真实收到的东西"，和后面各种朗读/屏蔽过滤无关，配合面板展示即可一眼判断。
+  try {
+    state.dmStats.total++;
+    state.dmStats.lastTs = Date.now();
+    state.dmStats.lastType = ev.type;
+    if (ev.type === 'danmaku') state.dmStats.danmaku++;
+  } catch (e) { /* 忽略 */ }
   if (process.env.DM_DEBUG) log('事件:', ev.type, '|', ev.uname, '|', ev.text || ev.giftName || '');
   // 统一清洗昵称和文案（<%xxx%> → xxx），避免朗读把符号念出来
   if (ev.uname) ev.uname = cleanName(ev.uname);
@@ -685,6 +1501,10 @@ function handleEvent(ev) {
   };
   // 弹幕特殊：先过 shouldSpeak 再决定是否显示事件（被拦截的弹幕不进事件日志，避免"发一个显示俩个"）
   if (ev.type === 'danmaku') {
+    // ★点歌指令拦截：必须在朗读相关过滤之前★
+    // 理由：点歌是独立功能，不该因为「关掉朗读」「仅朗读粉丝牌」「防刷屏窗口」就失效。
+    // 处理完直接 return —— 指令弹幕本身不朗读，只朗读执行结果（否则观众会听到"点歌光年之外"）
+    if (state.cfg.musicEnabled && handleMusicCommand(ev, pushEvent)) return;
     if (!state.cfg.readDanmaku) { if (process.env.DM_DEBUG) log('[danmaku] 被 readDanmaku 开关拦截'); return; }
     // 过滤空弹幕（开关开启时：纯空白/空文本跳过）
     if (state.cfg.filterEmptyDanmaku && !String(ev.text || '').trim()) {
@@ -792,7 +1612,14 @@ function handleEvent(ev) {
 // ---------------- 连接/断开 ----------------
 async function connectRoom(roomId, cookie) {
   // 已有同房间连接时直接复用（防止前端自动重连杀掉保留中的 B站连接）
-  if (state.danmaku && state.danmaku.inputRoomId === roomId) {
+  // 【必须同时确认连接还活着】历史 bug：原来只看"房间号相同"就复用，于是 Cookie 失效(1006)
+  // 之后连接已经死了、但 state.danmaku 对象还留着 → 前端每次重连都命中"复用"分支，
+  // 服务端还回一个假的 state:'connected'，结果页面显示已连接、实际一条弹幕都收不到，且永远不重建。
+  // running=true 覆盖"已连接"和"正在退避重连中"两种活着的情况；
+  // running=false（cookie_invalid / 已 close）则必须真正重建连接。
+  const connAlive = state.danmaku && state.danmaku.inputRoomId === roomId
+    && (state.danmaku.running === true || state.danmaku.connected === true);
+  if (connAlive) {
     log('已有同房间连接，复用不重建');
     await startHistoryPoll(roomId);
     sendClient({ type: 'status', state: 'connected', msg: '已连接(B站连接复用)' });
@@ -804,6 +1631,7 @@ async function connectRoom(roomId, cookie) {
   if (state.danmaku) { log('[来源] connectRoom 关闭旧连接'); stopHistoryPoll(); state.danmaku.close(); state.danmaku = null; }
   // 清旧房间元数据定时器（防泄漏：不清理的话旧 timer 引用被新赋值覆盖，会永远清不掉并继续推旧房间数据）
   if (state.roomStatsTimer) { clearInterval(state.roomStatsTimer); state.roomStatsTimer = null; }
+  if (state.dmStatsTimer) { clearInterval(state.dmStatsTimer); state.dmStatsTimer = null; }
   // 换房间 = 新会话：清旧房间进场合并缓冲 + 会话代数 +1（在飞的"仅朗读关注"判定落地后丢弃，防旧房间弹幕念进新房间）
   clearEnterBuffer();
   state.sessionId++;
@@ -826,6 +1654,18 @@ async function connectRoom(roomId, cookie) {
     state.fanCache = { ids: null, ts: 0 };
     state.fanRecent.clear();
   }
+  // ★把 Cookie 同步给 B 站音源（v5.4.x 修 bug）★
+  // 原来 BiliMusic 读的是 state.cfg.cookie，而那个字段从来没被赋过值 → 永远游客态，
+  // 面板填了大会员 Cookie 也拿不到无损档。游客态实测最高只给 192K AAC（251kbps）。
+  if (biliMusic) {
+    const had = !!biliMusic.cookie;
+    biliMusic.setCookie(fullCookie);
+    if (!!fullCookie !== had) {
+      log(fullCookie
+        ? '[online] B站音源已带入登录 Cookie（大会员可解锁无损档，普通号也会给更高默认档）'
+        : '[online] B站音源回到游客态（最高 192K AAC）');
+    }
+  }
   state.danmaku = new BiliDanmaku({
     roomId,
     cookie: fullCookie,
@@ -846,6 +1686,24 @@ async function connectRoom(roomId, cookie) {
   // 拉取并定时刷新直播间元数据（在线/看过/赞）
   await refreshRoomStats(fullCookie, roomId);
   state.roomStatsTimer = setInterval(() => refreshRoomStats(fullCookie, roomId), 30000);
+  // 健康度推送：连接建立时清零统计，之后每 5 秒推一次
+  // 面板据此显示「已监听 X 分钟 · 收到 N 条弹幕 · 最后一条多久前」，
+  // 让"房间冷清"和"程序坏了"一眼可辨（这是用户最容易误判的地方）
+  state.dmStats = { danmaku: 0, total: 0, lastTs: 0, lastType: '' };
+  state.dmStatsSince = Date.now();
+  if (state.dmStatsTimer) { clearInterval(state.dmStatsTimer); state.dmStatsTimer = null; }
+  const pushDmStats = () => {
+    sendClient({
+      type: 'dmStats',
+      danmaku: state.dmStats.danmaku,
+      total: state.dmStats.total,
+      lastAgoMs: state.dmStats.lastTs ? Date.now() - state.dmStats.lastTs : -1,
+      lastType: state.dmStats.lastType,
+      onlineSec: Math.floor((Date.now() - state.dmStatsSince) / 1000),
+    });
+  };
+  pushDmStats();
+  state.dmStatsTimer = setInterval(pushDmStats, 5000);
 }
 async function refreshRoomStats(cookie, roomId) {
   const stats = await fetchRoomStats(cookie, roomId);
@@ -858,6 +1716,8 @@ async function refreshRoomStats(cookie, roomId) {
 function stopAll(reason) {
   const dropped = state.synthQueue.length;
   state.synthQueue = [];
+  // 清节流等待定时器（v4.2）：断开后旧定时器不该再触发 pump，防跨会话残留
+  if (state.pumpTimer) { clearTimeout(state.pumpTimer); state.pumpTimer = null; }
   state.sessionId++; // 会话代数 +1：在飞的"仅朗读关注"异步判定落地后比对，旧会话事件直接丢弃
   sapi.purge(); // SAPI 引擎内部队列也清（否则断开后"系统内置"引擎继续念已入队文本）
   if (player && player.stdin && player.stdin.writable) {
@@ -875,6 +1735,12 @@ function stopAll(reason) {
   clearEnterBuffer();
   state.likeCounter = 0; // 本场点赞计数随会话结束归零（防跨会话/换房间累计）
   if (state.roomStatsTimer) { clearInterval(state.roomStatsTimer); state.roomStatsTimer = null; }
+  if (state.dmStatsTimer) { clearInterval(state.dmStatsTimer); state.dmStatsTimer = null; }
+  sendClient({ type: 'dmStats', danmaku: 0, total: 0, lastAgoMs: -1, lastType: '', onlineSec: 0, stopped: true });
+  // 音乐也一起停（保持"断开=全停"的一致语义：断开后不该还有音乐在响、还有队列等着播）
+  if (musicService) {
+    try { musicService.stop(); } catch (e) { log('[music] 断开时停止失败:', e.message); }
+  }
   log(reason + ' 已全停（队列:' + dropped + '条 + PURGE + 关连接 + 清游标）');
 }
 
@@ -976,7 +1842,11 @@ async function startHistoryPoll(roomId) {
       if (process.env.DM_DEBUG) log('历史游标建立:', maxTs);
     }
   } catch (e) { /* 建游标失败忽略，定时器首轮会重新建 */ }
-  historyTimer = setInterval(() => pollHistory(roomId), 1500); // 1.5 秒轮询，延迟≈2秒
+  // 3 秒轮询（v4.1 从原来的 1.5 秒放宽）：
+  //   · gethistory 是 B 站非官方接口，1.5s = 2400 次/小时、挂整天 5.76 万次，有被风控的风险
+  //   · 它只是「补漏」通道（实测对热门房间也返回空，不可靠），主通道是 WebSocket
+  //   · 3s = 1200 次/小时（减半），补漏延迟从约 2 秒变 3.5 秒，感知上几乎无差别
+  historyTimer = setInterval(() => pollHistory(roomId), 3000);
   pollHistory(roomId); // 启动后立即拉一次（从游标之后的新弹幕开始读）
 }
 
@@ -991,10 +1861,16 @@ try { fs.mkdirSync(FONTS_DIR, { recursive: true }); } catch (e) { /* 忽略 */ }
 const server = http.createServer(async (req, res) => {
   let urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
 
-  // 音色表（单一数据源 voices.json，经 lib/edge-tts.js 加载）：前端启动时拉取校正内嵌兜底表
+  // 音色表（单一数据源 voices.json / voices.azure.json，经对应 lib 加载）
+  // 前端启动/切换引擎时拉取：?engine=azure 返回 Azure 表（48+，含四川/河南/山东/广西/东北/吴语/粤语），
+  // 不加参数或 engine=edge 返回 Edge 表（14 个免费音色）
   if (urlPath === '/api/voices') {
+    const qs = (req.url || '').split('?')[1] || '';
+    const m = qs.match(/(?:^|&)engine=([a-z]+)/);
+    const which = m ? m[1] : 'edge';
+    const table = which === 'azure' ? azure.VOICES : edge.VOICES;
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(Object.keys(edge.VOICES)));
+    res.end(JSON.stringify(Object.keys(table)));
     return;
   }
 
@@ -1073,7 +1949,12 @@ const server = http.createServer(async (req, res) => {
     let done = false;
     const finish = (arr) => { if (done) return; done = true; res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(arr)); };
     const t = setTimeout(() => { try { child.kill(); } catch (e) {} finish([]); }, 8000);
-    child.stdout.on('data', d => out += d.toString());
+    // ★v4.2★ 这里最容易踩跨 chunk 截断：系统字体名成百上千条、全是中文，
+    // 管道会分成很多个 chunk 到达，边界切进汉字中间的概率极高 →
+    // 之前用 d.toString() 会让字体下拉里冒出 `微软雅�` 这种名字。
+    // setEncoding 交给 StringDecoder 处理边界（PowerShell 侧已设 OutputEncoding=UTF8，字节确实是 UTF-8）。
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', s => out += s);
     child.on('close', () => {
       clearTimeout(t);
       const seen = new Set();
@@ -1101,12 +1982,17 @@ const server = http.createServer(async (req, res) => {
     // 跑一段 PowerShell 取输出（8 秒熔断，失败不阻塞整体体检）
     const runPs = (script) => new Promise(resolve => {
       let child;
-      try { child = spawn('powershell', ['-NoProfile', '-Command', script], { windowsHide: true }); }
+      // ★v4.2★ 统一给脚本加 UTF-8 输出前缀（system-fonts 那处早就这么做了，这里之前漏了）。
+      // 目前父脚本输出全是数字，但一旦以后往体检项里加中文（比如设备名、语音名），
+      // 没这行就会按控制台默认 cp936 输出字节，Node 按 UTF-8 读 → 乱码。
+      const full = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" + script;
+      try { child = spawn('powershell', ['-NoProfile', '-Command', full], { windowsHide: true }); }
       catch (e) { return resolve(''); }
       let out = '';
       const done = () => resolve(out.trim());
       const t = setTimeout(() => { try { child.kill(); } catch (e) {} done(); }, 8000);
-      child.stdout.on('data', d => out += d.toString());
+      child.stdout.setEncoding('utf8'); // 同上：避免多字节字符被 chunk 边界切断
+      child.stdout.on('data', s => out += s);
       child.on('close', () => { clearTimeout(t); done(); });
       child.on('error', () => { clearTimeout(t); done(); });
     });
@@ -1135,7 +2021,7 @@ const server = http.createServer(async (req, res) => {
       else add('系统内置语音', 'warn', '未检测到系统语音', '切"系统内置"引擎时会无声；建议保持"晓晓在线"引擎');
     }
 
-    // 4) 晓晓在线合成通路（真实调一次微软 TTS，一次体检约 1-3 秒）
+    // 4) 在线合成通路（真实调一次云端 TTS，一次体检约 1-3 秒）
     if (state.cfg.engine === 'edge') {
       const t0 = Date.now();
       try {
@@ -1145,8 +2031,39 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         add('晓晓在线合成', 'fail', '合成失败：' + String(e.message).slice(0, 60), '确认能访问微软语音服务（网络/代理/防火墙）；或临时切"系统内置"引擎');
       }
+    } else if (state.cfg.engine === 'azure') {
+      const cs = azure.circuitState();
+      if (cs.open) {
+        // 冷却期内不发起请求：体检本身也是一次消耗，不能把自己也烧掉
+        add('Azure 合成', 'warn',
+          '当前处于冷却期（' + cs.reason + '），还剩 ' + cs.leftSec + ' 秒',
+          '这段时间播报会自动走 Edge，不会哑。改 Key/区域、或切换一次引擎即可立即复位');
+      } else {
+        const t0 = Date.now();
+        try {
+          const wav = await azure.synthesize('弹幕姬体检', state.cfg.voice, { rate: 0, pitch: 0 }, {
+            azureKey: state.cfg.azureKey,
+            azureRegion: state.cfg.azureRegion,
+            azureRateLimit: state.cfg.azureRateLimit,
+          });
+          if (wav && wav.length > 1000) add('Azure 合成', 'ok', '合成正常（' + Math.round(wav.length / 1024) + 'KB，' + (Date.now() - t0) + 'ms）');
+          else add('Azure 合成', 'fail', '合成返回空音频', '检查 Azure Key/区域是否正确');
+        } catch (e) {
+          const hint = e.code === 'AZURE_NO_KEY' ? '还没填 Azure Key：右栏「语音引擎」里粘贴密钥'
+            : e.code === 'AZURE_BAD_KEY' ? 'Key 无效或已过期：去 Azure 门户复制「密钥1」重新填'
+              : e.code === 'AZURE_RATE_LIMIT' ? '触发 F0 免费层限流（' + state.cfg.azureRateLimit + ' 次/分钟）：已自动降级 Edge 播报，不影响直播'
+                : '确认区域填对（如 eastasia）、语音资源已创建；失败时会自动降级 Edge';
+          add('Azure 合成', 'fail', '合成失败：' + String(e.message).slice(0, 60), hint);
+        }
+      }
+      // 额度分配模式（让人一眼看出当前是怎么花的）
+      add('Azure 额度分配', 'ok',
+        state.cfg.azureHighValueOnly
+          ? '分级：礼物 / SC / 上舰 用 Azure，普通弹幕走 Edge'
+          : '全量：所有事件都用 Azure（弹幕密集时可能撞限流，会自动降级 Edge）',
+        state.cfg.azureHighValueOnly ? '' : '想省额度可在右栏勾选「仅礼物/SC/上舰用 Azure」');
     } else {
-      add('晓晓在线合成', 'ok', '当前用系统内置引擎，跳过在线检测');
+      add('在线合成', 'ok', '当前用系统内置引擎，跳过在线检测');
     }
 
     // 5) B站接口连通
@@ -1195,7 +2112,15 @@ const server = http.createServer(async (req, res) => {
       const closeFlag = path.join(SAVE_DIR, 'overlay-close.flag');
       try { fs.unlinkSync(closeFlag); } catch (e) { /* 无残留标志忽略 */ } // 清掉上次关闭残留，避免刚启动就被误关
       if (fs.existsSync(electronExe)) {
-        spawn(electronExe, [overlayDir], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        // ★隐藏坑（2026-10-29 实测发现）★ 必须剔除 ELECTRON_RUN_AS_NODE。
+        // 部分开发环境（Electron 宿主 / VS Code 系工具链 / 某些全局安装器）会把
+        // ELECTRON_RUN_AS_NODE=1 写进系统或父进程环境。一旦存在，electron.exe 会以
+        // 【纯 Node 模式】启动 → overlay/main.js 里 require('electron') 直接抛
+        // "Cannot find module 'electron'" → 透明窗静默打不开（连 save/overlay.log 都不生成），
+        // 排查时完全看不出线索。这里显式删掉该变量，保证走真正的 Electron 主进程。
+        const eEnv = Object.assign({}, process.env);
+        delete eEnv.ELECTRON_RUN_AS_NODE;
+        spawn(electronExe, [overlayDir], { detached: true, stdio: 'ignore', windowsHide: true, env: eEnv }).unref();
         log('已通过接口启动透明弹幕窗');
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: true, msg: '透明弹幕窗已启动' }));
@@ -1435,7 +2360,7 @@ wss.on('connection', (ws) => {
   // 有页面重连 → 取消"叉掉页面自动关闭"倒计时（刷新/重开页面时 7 秒内必连上）
   if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = null; log('页面重连，取消自动关闭'); }
   log('浏览器新连接 (uid=' + (ws._upgradeReq?.headers?.['sec-websocket-key']?.slice(0, 8) || '?') + ')'); // 入口日志：每次新连接都有，便于排查重连
-  sendClient({ type: 'cfg', cfg: state.cfg });
+  sendClient({ type: 'cfg', cfg: broadcastCfg() });
   if (state.danmaku) {
     sendClient({ type: 'status', state: 'connected', msg: '已连接(B站连接保留)' });
   } else {
@@ -1444,11 +2369,58 @@ wss.on('connection', (ws) => {
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
+    // ★面板操作口令★：点歌机的写操作，非本机访问必须带对口令才放行
+    if (PANEL_OP_TYPES.has(msg.type) && !panelOpAllowed(ws, msg)) {
+      const local = wsIsLocal(ws);
+      const hasPwd = !!String(state.cfg.musicOpPassword || '');
+      ws.send(JSON.stringify({
+        type: 'musicResult', action: msg.type, ok: false, denied: true,
+        reason: local ? '口令错误' : (hasPwd ? '远端操作需要正确口令' : '远端操作已禁用（面板口令未设置）'),
+      }));
+      log('[music] 拒绝面板操作:', msg.type, '| 来源', (ws._socket && ws._socket.remoteAddress) || '?');
+      return;
+    }
     switch (msg.type) {
       case 'connect': connectRoom(String(msg.roomId || '').trim(), String(msg.cookie || '').trim()); break;
       case 'disconnect': disconnectRoom(); break;
       case 'config':
+        // 记录 Azure 凭据/引擎旧值：用户改 Key、改区域、切引擎 → 说明他在修配置，
+        // 必须复位熔断，否则「Key 填错触发 5 分钟冷却，改对了还要干等」纯属冤枉
+        const oldAzureKey = state.cfg.azureKey;
+        const oldAzureRegion = state.cfg.azureRegion;
+        const oldEngine = state.cfg.engine;
+        // ★必须在 Object.assign 之前取★
+        // 这两行原来写在下面「点歌机配置兜底」那段里，那时新配置已经合并进来，
+        // 取到的"旧值"其实是新值 → 下面 diff 永远相等 → 面板拖动音乐音量/切点歌开关
+        // 只写进 config.json、从不通知播放进程（弹幕口令走 applyMusicVolume 直连，所以不受影响）。
+        // 症状：滑块动了、面板数字变了、音乐音量纹丝不动。v5.0 修。
+        const oldMusicEnabled = state.cfg.musicEnabled;
+        const oldMusicVolume = state.cfg.musicVolume;
+        // 优先 UP 名单也要在合并前取旧值：一改动就得清点歌索引（见下面）
+        const oldPreferUps = state.cfg.musicPreferUps;
         Object.assign(state.cfg, msg.cfg || {});
+        // 配置一变就放开语速日志节流：否则端到端测试要等满 10 秒才可能抓到那条日志，
+        // 排查时也看不到"这次改完到底有没有生效"。配置变更本来就低频，不会刷屏。
+        lastRateBoostLogAt = 0;
+        // ★优先 UP 名单变了 → 清空点歌索引★
+        // 索引记的是「关键词 → 上次选中的那条曲目」。名单一改，观众再点同一首歌
+        // 本该换成新名单里的版本，但索引会把它拽回旧那条 —— 那优先 UP 就白设了。
+        if (String(state.cfg.musicPreferUps || '') !== String(oldPreferUps || '')) {
+          if (biliMusic) biliMusic.setPreferUps(state.cfg.musicPreferUps);
+          if (onlineMusic) onlineMusic.memoClear();
+          log('[online] 优先UP名单已更新，点歌索引已清空（避免继续复用旧版本）');
+        }
+        if (state.cfg.azureKey !== oldAzureKey || state.cfg.azureRegion !== oldAzureRegion || state.cfg.engine !== oldEngine) {
+          azure.resetCircuit();
+          lastCircuitLogAt = 0;
+          if (state.cfg.engine === 'azure' && oldEngine !== 'azure') {
+            log('[TTS] 已切到 Azure 引擎，熔断/限流状态复位（可用额度重新计算）');
+          } else if (state.cfg.engine !== 'azure' && oldEngine === 'azure') {
+            log('[TTS] 已离开 Azure 引擎，熔断状态已清除');
+          } else {
+            log('[TTS] Azure Key/区域已更新，熔断状态复位');
+          }
+        }
         // 防刷屏窗口兜底：非法值恢复默认 0（不防刷屏）
         const dw = state.cfg.dedupWindowMs;
         if (typeof dw !== 'number' || isNaN(dw) || dw < 0 || dw > 999000) state.cfg.dedupWindowMs = 0;
@@ -1482,11 +2454,396 @@ wss.on('connection', (ws) => {
         if (typeof state.cfg.readFollowOnly !== 'boolean') state.cfg.readFollowOnly = false;
         if (typeof state.cfg.readFollowing !== 'boolean') state.cfg.readFollowing = false;
         if (typeof state.cfg.priorityGift !== 'boolean') state.cfg.priorityGift = true; // 打赏插队默认开
+        // Azure 额度分级兜底：非布尔恢复 false（默认全部走 Azure）
+        if (typeof state.cfg.azureHighValueOnly !== 'boolean') state.cfg.azureHighValueOnly = false;
+        // Azure 区域兜底：非字符串/空 → eastasia（填错区域会导致全部 403）
+        if (typeof state.cfg.azureRegion !== 'string' || !state.cfg.azureRegion.trim()) state.cfg.azureRegion = 'eastasia';
+        // Azure 限流兜底：1-200 整数
+        const arl = Number(state.cfg.azureRateLimit);
+        if (!Number.isFinite(arl) || arl < 1 || arl > 200) state.cfg.azureRateLimit = 20;
         // 音色兜底（全局 + 分事件统一）：非法/不存在的音色名拉回合法值，防历史假音色残留导致合成失败落 SAPI
         sanitizeVoiceConfig();
-        sendClient({ type: 'cfg', cfg: state.cfg });
+        // ---- 点歌机配置兜底（非法值一律拉回默认，防前端传脏数据把队列规则搞乱）----
+        // 注意：oldMusicEnabled / oldMusicVolume 已在 Object.assign 之前取好（见上面 case 'config' 开头）
+        if (typeof state.cfg.musicEnabled !== 'boolean') state.cfg.musicEnabled = false;
+        const mv = Number(state.cfg.musicVolume);
+        state.cfg.musicVolume = (Number.isFinite(mv) && mv >= 0 && mv <= 100) ? Math.round(mv) : 80;
+        // 【已弃用 v5.0】闪避等级固定 4%，这里只做存档归一化，运行时不再读它
+        const mdl = Number(state.cfg.musicDuckLevel);
+        state.cfg.musicDuckLevel = (Number.isFinite(mdl) && mdl >= 0 && mdl <= 100) ? Math.round(mdl) : 4;
+        const muc = Number(state.cfg.musicUserCooldown);
+        state.cfg.musicUserCooldown = (Number.isFinite(muc) && muc >= 0 && muc <= 3600) ? Math.round(muc) : 120;
+        const mum = Number(state.cfg.musicUserMax);
+        // 每人上限 1-10（少爷 2026-11-13 定：每人最多 10 首）
+        state.cfg.musicUserMax = (Number.isFinite(mum) && mum >= 1 && mum <= 10) ? Math.round(mum) : 1;
+        const mqm = Number(state.cfg.musicQueueMax);
+        // 总池子上限 20 首
+        state.cfg.musicQueueMax = (Number.isFinite(mqm) && mqm >= 1 && mqm <= 20) ? Math.round(mqm) : 20;
+        const mtc = Number(state.cfg.musicTrackCooldown);
+        state.cfg.musicTrackCooldown = (Number.isFinite(mtc) && mtc >= 0 && mtc <= 1440) ? Math.round(mtc) : 0;
+        if (!Array.isArray(state.cfg.musicBlockTitles)) state.cfg.musicBlockTitles = [];
+        if (!Array.isArray(state.cfg.musicBlockArtists)) state.cfg.musicBlockArtists = [];
+        // v5.0：旧总开关 → 两个细分开关。老配置里如果 musicReadDanmaku=false（他关过播报），
+        // 两个新开关继承为 false，别让升级后突然开始念；之后只认新字段。
+        if (typeof state.cfg.musicReadDanmaku !== 'boolean') state.cfg.musicReadDanmaku = true;
+        if (typeof state.cfg.musicTtsOk !== 'boolean') state.cfg.musicTtsOk = state.cfg.musicReadDanmaku !== false;
+        if (typeof state.cfg.musicTtsFail !== 'boolean') state.cfg.musicTtsFail = state.cfg.musicReadDanmaku !== false;
+        if (typeof state.cfg.musicAllowSameSong !== 'boolean') state.cfg.musicAllowSameSong = false;
+        // 权限矩阵兜底：字段缺失/类型不对一律回到「只勾房管」（绝不能因为脏数据变成默认放开）
+        ['musicPermSkip', 'musicPermPause', 'musicPermClear', 'musicPermVolume'].forEach(k => {
+          const v = (state.cfg[k] && typeof state.cfg[k] === 'object') ? state.cfg[k] : {};
+          state.cfg[k] = {
+            admin: typeof v.admin === 'boolean' ? v.admin : true,
+            fan: typeof v.fan === 'boolean' ? v.fan : false,
+            guest: typeof v.guest === 'boolean' ? v.guest : false,
+          };
+        });
+        // 点歌权限单独兜底：★默认三个全开★，因为 v4.5 之前点歌对所有人开放，
+        // 跟着上面那套默认（只勾房管）会把观众的嘴一下堵上 —— 那是行为倒退，不是修复。
+        {
+          const pa = (state.cfg.musicPermAdd && typeof state.cfg.musicPermAdd === 'object') ? state.cfg.musicPermAdd : {};
+          state.cfg.musicPermAdd = {
+            admin: typeof pa.admin === 'boolean' ? pa.admin : true,
+            fan: typeof pa.fan === 'boolean' ? pa.fan : true,
+            guest: typeof pa.guest === 'boolean' ? pa.guest : true,
+          };
+        }
+        if (typeof state.cfg.musicOpPassword !== 'string') state.cfg.musicOpPassword = '';
+        state.cfg.musicOpPassword = state.cfg.musicOpPassword.slice(0, 32);
+        // 音量/开关变化 → 同步到音乐进程（只在真变了时发，避免每次存配置都写管道）
+        if (musicService) {
+          if (state.cfg.musicEnabled !== oldMusicEnabled) {
+            log('[music] 点歌功能 ' + (state.cfg.musicEnabled ? '已开启' : '已关闭'));
+            if (!state.cfg.musicEnabled) { try { musicService.stop(); } catch (e) { /* 忽略 */ } }
+            else musicService.setVolume(state.cfg.musicVolume);
+          } else if (state.cfg.musicVolume !== oldMusicVolume) {
+            musicService.setVolume(state.cfg.musicVolume);
+          }
+        }
+        sendClient({ type: 'cfg', cfg: broadcastCfg() });
         saveConfigDebounced(); // 防抖写 config.json（拖动滑块高频时只写一次）
         break;
+      // ---------------- 点歌机（P1） ----------------
+      case 'musicStatus':
+        ws.send(JSON.stringify({ type: 'musicStatus', status: musicStatusPayload() }));
+        break;
+      case 'musicImport': {
+        // ★v5.1：锁定 music 目录后，这里不再接受任意路径★
+        // 为什么 type 名还叫 musicImport 而不改名：改名要连带动 lib/panel-auth.js 的
+        // PANEL_OP_TYPES 和 tools/test-panel-auth.js 的保护清单，收益只有"名字好听"。
+        // 语义已经变了：msg.dir 一律忽略，歌库只有一个真相来源 —— <程序目录>/music。
+        // 前端那个按钮也从「导入」改成了「重新扫描」。
+        if (!musicService) { ws.send(JSON.stringify({ type: 'musicResult', action: 'import', ok: false, reason: '音乐服务未启动' })); break; }
+        const r = scanMusicDir('手动重扫');
+        ws.send(JSON.stringify(Object.assign({ type: 'musicResult', action: 'import' }, r)));
+        break;
+      }
+      case 'musicList': {
+        const list = musicService ? musicService.list() : [];
+        ws.send(JSON.stringify({ type: 'musicList', tracks: list, total: list.length }));
+        break;
+      }
+      case 'musicSearch': {
+        const res = musicService ? musicService.search(String(msg.kw || ''), Math.min(50, Number(msg.limit) || 20)) : [];
+        ws.send(JSON.stringify({ type: 'musicSearchResult', kw: msg.kw || '', tracks: res }));
+        break;
+      }
+      case 'musicDeleteTrack': {
+        const okDel = musicService ? musicService.removeTrack(String(msg.id || '')) : false;
+        ws.send(JSON.stringify({ type: 'musicResult', action: 'deleteTrack', ok: okDel }));
+        break;
+      }
+      case 'musicClearLibrary': {
+        const n = musicService ? musicService.clearLibrary() : 0;
+        log('[music] 清空歌库，删除', n, '首');
+        ws.send(JSON.stringify({ type: 'musicResult', action: 'clearLibrary', ok: true, removed: n }));
+        break;
+      }
+      case 'musicEnqueue': {
+        if (!musicService) { ws.send(JSON.stringify({ type: 'musicResult', action: 'enqueue', ok: false, reason: '音乐服务未启动' })); break; }
+        if (!state.cfg.musicEnabled) { ws.send(JSON.stringify({ type: 'musicResult', action: 'enqueue', ok: false, reason: '点歌功能未开启' })); break; }
+        // ★★v5.1：面板点歌 = 豁免队列规则 + 排队尾★（少爷 2026-11-15 定）★★
+        // 为什么豁免（bypass）：这是主播自己/房管在操作，不该被「观众每人限 1 首」「点歌冷却 120 秒」
+        //   这种防刷规则拦住。旧实现不传 bypass，而面板点歌的 uname 恒为「面板点歌」、uid 恒为 0
+        //   → userKey 永远是 'n:面板点歌' → **连点第 2 首直接被拒**
+        //   （实测原话："你已经排了 1 首，等唱完再点"）。默认配置下主播只能点 1 首。
+        // 为什么不再插队（priority）：旧实现 priority 默认 true，于是连点 A/B/C 队列变成 C→B→A，
+        //   点歌顺序和播放顺序正好相反。现在默认排队尾，想插队由调用方显式传 priority:true。
+        // ★bypass 只豁免频率/配额★：黑名单、池子容量、重复歌照样管（见 music-queue.checkRules 注释）
+        const er = musicService.enqueue(String(msg.id || ''), {
+          uid: Number(msg.uid) || 0,
+          uname: String(msg.uname || '面板点歌'),
+          priority: msg.priority === true,
+          bypass: true,
+        });
+        if (er.ok) log('[music] 点歌:', er.item.track.title, '位置', er.position);
+        ws.send(JSON.stringify(Object.assign({ type: 'musicResult', action: 'enqueue' }, er, er.item ? { position: er.position } : {})));
+        break;
+      }
+      case 'musicSkip': {
+        const it = musicService ? musicService.skip() : null;
+        log('[music] 切歌', it ? '→ ' + it.track.title : '忽略（队列暂时没有歌曲，当前曲目继续）');
+        break;
+      }
+      case 'musicPause': {
+        const ok = musicService ? musicService.pause() : false;
+        log('[music] 面板暂停', ok ? '成功' : '失败（没有在放的歌）');
+        ws.send(JSON.stringify({ type: 'musicResult', action: 'pause', ok }));
+        break;
+      }
+      case 'musicResume': {
+        const ok = musicService ? musicService.resume() : false;
+        log('[music] 面板继续播放', ok ? '成功' : '失败（不是暂停状态）');
+        ws.send(JSON.stringify({ type: 'musicResult', action: 'resume', ok }));
+        break;
+      }
+      case 'musicStop': {
+        const n = musicService ? musicService.stop() : 0;
+        log('[music] 停止播放，清空', n, '首等待');
+        break;
+      }
+      case 'musicRemove': {
+        const it = musicService ? musicService.removeAt(Number(msg.pos) || 0) : null;
+        ws.send(JSON.stringify({ type: 'musicResult', action: 'remove', ok: !!it }));
+        break;
+      }
+      case 'musicClearQueue': {
+        const n = musicService ? musicService.clearQueue() : 0;
+        ws.send(JSON.stringify({ type: 'musicResult', action: 'clearQueue', ok: true, removed: n }));
+        break;
+      }
+      case 'musicVolume': {
+        const v = musicService ? musicService.setVolume(msg.volume) : 0;
+        ws.send(JSON.stringify({ type: 'musicResult', action: 'volume', ok: true, volume: v }));
+        break;
+      }
+      // ---- 在线音源（v5.2）----
+      case 'musicOnlineStatus': {
+        ws.send(JSON.stringify({ type: 'musicOnlineStatus', status: onlineStatusPayload() }));
+        break;
+      }
+      case 'musicOnlineSearch': {
+        const kw = String(msg.kw || '').trim();
+        if (!state.cfg.musicOnlineEnabled) {
+          safeWsSend(ws, { type: 'musicResult', action: 'onlineSearch', ok: false, reason: '在线音源未开启（面板勾选后重启生效）' });
+          break;
+        }
+        if (!kw) {
+          safeWsSend(ws, { type: 'musicResult', action: 'onlineSearch', ok: false, reason: '关键词为空' });
+          break;
+        }
+        log('[online] 面板搜索:', kw);
+        const limit = Math.min(30, Number(msg.limit) || 10);
+        // ★两路并发搜，不是串行回退★ 常规源（酷我/酷狗原生接口）+ B 站。
+        // 串行要等常规源确认"没结果"才启 B 站，等于白等一次超时；
+        // 并发只多花 B 站那一次请求（约 500ms），换来一次搜索看到全部候选。
+        // ★v5.4★ 洛雪暂存后常规源那路不发了 —— 它的超时是 12 秒，白等一次能把面板搜到怀疑人生。
+        const normalTask = LX_PAUSED
+          ? Promise.resolve({ ok: true, results: [], reason: '' })
+          : onlineSearch(kw, { limit, log: (...a) => log(...a) })
+            .catch(e => ({ ok: false, results: [], reason: e.message }));
+        const biliTask = (biliMusic && state.cfg.musicBiliEnabled !== false)
+          ? biliMusic.search(kw, biliSearchOpts())
+            .catch(e => ({ ok: false, list: [], reason: e.message }))
+          : Promise.resolve({ ok: false, list: [], reason: 'B 站源未开启' });
+
+        Promise.all([normalTask, biliTask])
+          .then(([nr, br]) => {
+            const normal = (nr.results || []).map(x => ({
+              source: x.source, songmid: x.songmid, hash: x.hash,
+              name: x.name, singer: x.singer, album: x.album,
+              duration: x.duration, qualities: x.qualities, score: x.score,
+            }));
+            // B 站结果用 bvid 定位，不需要 songmid/hash
+            const bili = (br.list || []).map(x => ({
+              source: 'bili', bvid: x.bvid,
+              name: x.name, singer: x.singer, duration: x.duration, play: x.play,
+            }));
+            // ★别直接 concat★ limit 只约束了常规源，B 站那路默认返 27 条，
+            // 直接拼会让面板拿到 limit+27 条（实测 limit=8 返回 35 条，列表炸长）。
+            // 按配额取：常规源优先，但给 B 站留名额 —— 否则常规源一占满，
+            // B 站就一条都看不见，接这个兜底源等于白接。总数封顶 limit，
+            // 任一路不足时用另一路剩下的补满。
+            const biliQuota = Math.max(2, Math.min(6, Math.floor(limit / 3)));
+            const normalQuota = Math.max(1, limit - biliQuota);
+            let results;
+            if (LX_PAUSED) {
+              // 洛雪暂存：只有 B 站一路，不需要在两边分名额，直接按 limit 取
+              results = bili.slice(0, limit);
+            } else {
+              results = normal.slice(0, normalQuota).concat(bili.slice(0, biliQuota));
+              if (results.length < limit) {
+                results = results.concat(
+                  normal.slice(normalQuota), bili.slice(biliQuota),
+                ).slice(0, limit);
+              }
+            }
+            let reason = '';
+            if (!results.length) reason = [nr.reason, br.reason].filter(Boolean).join('；') || '没搜到';
+            log('[online] 「' + kw + '」' + (LX_PAUSED
+              ? 'B 站 ' + bili.length + ' 条'
+              : '常规源 ' + normal.length + ' 条 + B 站 ' + bili.length
+                + ' 条 → 按 limit ' + limit + ' 取 ' + results.length
+                + '（B 站配额 ' + biliQuota + '）')
+              + '，取 ' + results.length);
+            safeWsSend(ws, {
+              type: 'musicResult', action: 'onlineSearch', ok: results.length > 0, kw,
+              reason, results,
+            });
+          })
+          .catch(e => safeWsSend(ws, { type: 'musicResult', action: 'onlineSearch', ok: false, reason: e.message }));
+        break;
+      }
+      case 'musicOnlineEnqueue': {
+        // 两种用法：给 kw（自己搜最佳并点）/ 给 result（点用户在面板里选中的那条）
+        if (!state.cfg.musicOnlineEnabled || !onlineMusic) {
+          safeWsSend(ws, { type: 'musicResult', action: 'onlineEnqueue', ok: false, reason: '在线音源未开启' });
+          break;
+        }
+        if (!musicService) {
+          safeWsSend(ws, { type: 'musicResult', action: 'onlineEnqueue', ok: false, reason: '音乐服务未启动' });
+          break;
+        }
+        const target = msg.result && typeof msg.result === 'object' ? msg.result : null;
+        const kw2 = String(msg.kw || '').trim();
+        if (!target && !kw2) {
+          safeWsSend(ws, { type: 'musicResult', action: 'onlineEnqueue', ok: false, reason: '没有指定要点的歌' });
+          break;
+        }
+        const om = onlineMusic;
+        const enqOpts = {
+          uid: Number(msg.uid) || 0,
+          uname: String(msg.uname || '面板点歌'),
+          priority: msg.priority === true,
+          bypass: true,   // 面板/主播点歌：豁免冷却与每人上限（跟本地歌库面板点歌同一口径）
+        };
+        log('[online] 在线点歌:', target ? (target.name + ' / ' + target.singer) : kw2);
+        (async () => {
+          const quality = state.cfg.musicOnlineQuality || '320k';
+          let res = target
+            ? await om.resolveOne(target, { quality })
+            : (LX_PAUSED
+              // ★v5.4★ 洛雪暂存后跳过洛雪搜索链 —— host 为 null 时 resolveSong 必然返回
+              // 「音源宿主未启动」，白绕一圈还刷一条错误日志。直接落到下面的 B 站分支。
+              ? { ok: false, reason: '洛雪已暂存' }
+              : await om.resolveSong(kw2, {
+                quality,
+                maxTries: Number(state.cfg.musicOnlineMaxTries) || 5,
+                log: (...a) => log(...a),
+              }));
+
+          // ★B 站兜底★ 常规源（酷我/酷狗）没拿到 → 再问 B 站。
+          // 这就是"兜底源"的实际落点：常规源搜不到冷门歌、或者洛雪那批脚本全废的时候，
+          // 这里仍然能把歌点出来。只在"给关键词"时兜底，用户在面板明确选了某一条就不换。
+          if (!res.ok && !target && biliMusic && state.cfg.musicBiliEnabled !== false) {
+            // ★先查索引：这个关键词上次点的是哪条★ 命中且缓存还在 → 一次搜索都不用发。
+            // 跟弹幕路径同一套索引，面板和弹幕点同一首歌互相也能吃到。
+            const memo = om.memoGet(kw2, { source: 'bili' });
+            if (memo) {
+              const rm = await om.resolveOne(memo, { quality });
+              if (rm.ok && rm.cached) {
+                res = rm;
+                log('[online] 面板点歌命中索引：' + kw2 + '（跳过搜索，直接放缓存）');
+              }
+            }
+          }
+          if (!res.ok && !target && biliMusic && state.cfg.musicBiliEnabled !== false) {
+            log(LX_PAUSED
+              ? '[online] 面板点歌走 B 站源:'
+              : '[online] 常规源没拿到（' + (res.reason || '未知') + '），回退 B 站源');
+            try {
+              const bs = await biliMusic.search(kw2, biliSearchOpts());
+              if (bs.ok && bs.list.length) {
+                // v5.4：洛雪暂存后 B 站是唯一源，至少试 5 条（跟弹幕路径同一口径）
+                const want = LX_PAUSED
+                  ? Math.max(5, Number(state.cfg.musicOnlineMaxTries) || 5)
+                  : (Number(state.cfg.musicOnlineMaxTries) || 5);
+                const tries = bs.list.slice(0, Math.min(want, bs.list.length));
+                for (const item of tries) {
+                  const r2 = await om.resolveOne(item, { quality });
+                  if (r2.ok) { res = r2; break; }
+                }
+                if (!res.ok) res.reason = 'B 站试了 ' + tries.length + ' 条都没拿到';
+              } else {
+                res.reason = bs.reason || 'B 站没搜到';
+              }
+            } catch (e) {
+              log('[online] B 站兜底异常:', e.message);
+              res.reason = 'B 站搜索异常: ' + e.message;
+            }
+            // 记住这次选中的版本，下次同一个关键词直接找它
+            if (res.ok && res.meta) om.memoSet(kw2, res.meta);
+          }
+
+          if (!res.ok) {
+            log('[online] 在线点歌失败:', res.reason || '未知');
+            safeWsSend(ws, { type: 'musicResult', action: 'onlineEnqueue', ok: false, reason: res.reason || '没拿到可用音频' });
+            return;
+          }
+          const meta = res.meta || target || {};
+          const track = {
+            // ★id 用缓存文件名，不用歌曲 id★ 同一首歌不同平台 id 不同，
+            // 用缓存文件名才能让「这首正在放」「已经在队列里」这两条判重规则认得出来。
+            id: 'online:' + path.basename(res.file, path.extname(res.file)),
+            path: res.file,
+            title: meta.name || path.basename(res.file),
+            artist: meta.singer || '',
+            filename: path.basename(res.file),
+            ext: path.extname(res.file),
+            online: true,
+          };
+          const er = musicService.enqueueByTrack(track, enqOpts);
+          log('[online] ' + (er.ok ? '入队成功' : '入队被拒: ' + er.reason) + '（' + track.title + '）');
+          safeWsSend(ws, {
+            type: 'musicResult', action: 'onlineEnqueue', ok: er.ok,
+            reason: er.reason || '',
+            track: { id: track.id, title: track.title, artist: track.artist },
+            cached: !!res.cached, from: res.from || '', totalMs: res.totalMs || 0,
+          });
+        })().catch(e => {
+          log('[online] 在线点歌异常:', e.message);
+          safeWsSend(ws, { type: 'musicResult', action: 'onlineEnqueue', ok: false, reason: e.message });
+        });
+        break;
+      }
+      case 'musicOnlineCleanCache': {
+        if (!onlineMusic) { safeWsSend(ws, { type: 'musicResult', action: 'onlineCleanCache', ok: false, reason: '在线音源未开启' }); break; }
+        const c = onlineMusic.cleanCache();
+        log('[online] 清理缓存:', c.removed, '个，剩', c.kept, '个');
+        safeWsSend(ws, { type: 'musicResult', action: 'onlineCleanCache', ok: true, removed: c.removed, kept: c.kept, bytes: c.bytes });
+        break;
+      }
+      case 'musicOnlineReload': {
+        // v5.4：洛雪暂存时没有宿主可重扫 —— 返回成功 + 0 个新增，别让面板报「在线音源未开启」
+        // （在线音源明明开着，只是没有脚本源了，报那个错会让少爷以为开关坏了）
+        if (!lxHost) {
+          safeWsSend(ws, {
+            type: 'musicResult', action: 'onlineReload', ok: true, added: [],
+            status: onlineStatusPayload(),
+          });
+          break;
+        }
+        log('[online] 重扫音源脚本…');
+        lxHost.reload()
+          .then(r => {
+            log('[online] 重扫完成，新增', r.added.length, '个');
+            safeWsSend(ws, { type: 'musicResult', action: 'onlineReload', ok: true, added: r.added, status: onlineStatusPayload() });
+          })
+          .catch(e => safeWsSend(ws, { type: 'musicResult', action: 'onlineReload', ok: false, reason: e.message }));
+        break;
+      }
+      // 调试：注入一条假事件（仅 DM_DEBUG=1 生效）。
+      // 为什么需要：真实弹幕只能从 B站 WS 进来，客户端没法伪造，
+      // 而「弹幕点歌」这类功能必须端到端验证（配置下发→指令分支→朗读反馈→队列变化），
+      // 总不能让观众真的打字来测。与已有的 /api/debug/* 端点同一套路，生产环境不生效。
+      case 'debugEvent': {
+        if (!process.env.DM_DEBUG || process.env.DM_DEBUG === '0') break;
+        const fakeEv = msg.ev;
+        if (!fakeEv || !fakeEv.type) break;
+        handleEvent(fakeEv);
+        ws.send(JSON.stringify({ type: 'debugEventAck', ok: true, ev: fakeEv.type }));
+        break;
+      }
       case 'test':
         pushSpeech('你好，这是测试语音，哔哩哔哩弹幕姬工作正常', 'test');
         break;
@@ -1549,14 +2906,33 @@ function startListen(port, retriesLeft) {
     if (actualPort !== (parseInt(PORT, 10) || 3000)) log('注意：默认端口被占用，本次自动换到端口 ' + actualPort);
     logEnvironment(); // 输出环境诊断块
     initPlayer(); // 启动系统播放器（晓晓WAV直出，免浏览器）
+    initMusicService(); // 启动点歌机音乐服务（独立进程，与朗读解耦）
+    initOnlineMusic();  // 在线音源（默认关；开了才起音源脚本子进程）
     console.log('==============================================');
     console.log('  B站语音弹幕姬 已启动');
     console.log(`  浏览器打开:  http://localhost:${actualPort}`);
     console.log('  关闭服务:   Ctrl+C');
-    console.log('  runtime: node/' + process.version + ' · channel: dm-2609-7A3F');
+    console.log('  v5.5 · runtime: node/' + process.version + ' · build: dm-2611-30A');
     console.log('==============================================');
   });
 }
+// ---------------- 退出清理（防子进程残留） ----------------
+// 铁律：应用退出不许偷跑后台。正常情况下 server 退出 → stdin 管道关闭 → 子进程读到 EOF 自退；
+// 但 Windows 下 Ctrl+C 有时是硬杀，管道不一定优雅关闭，子进程可能变孤儿 → 显式收一次。
+// player.py 只认 __PURGE__（没有 __QUIT__），所以只对音乐进程做 dispose。
+let exiting = false;
+function gracefulExit(code) {
+  if (exiting) return;
+  exiting = true;
+  try { if (musicService) musicService.dispose(); } catch (e) { /* 忽略 */ }
+  // ★在线音源的子进程必须一起杀掉★ 否则退出后留一堆 node 进程（少爷铁律：不许偷跑后台）
+  disposeOnlineMusic();
+  setTimeout(() => process.exit(code), 600);
+}
+process.on('SIGINT', () => gracefulExit(0));
+process.on('SIGTERM', () => gracefulExit(0));
+process.on('SIGHUP', () => gracefulExit(0));
+
 // 启动前清掉旧 port.txt（防 start.bat 读到上次的旧端口开错页面；监听成功后会立刻重写）
 try { fs.unlinkSync(path.join(SAVE_DIR, 'port.txt')); } catch (e) { /* 忽略 */ }
 startListen(actualPort, 10);

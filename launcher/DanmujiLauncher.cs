@@ -42,7 +42,18 @@ static class DanmujiLauncher
 
         // exe → cmd → node：cmd /c 做日志重定向(> 覆盖，与 vbs 时代行为一致)并常驻持有文件句柄
         // CreateNoWindow 隐藏控制台（exe 本身 winexe 无窗口，cmd 也不再新建）
-        string args = "/c cd /d \"" + dir + "\" && \"" + nodeExe + "\" server.js > log.txt 2> log-err.txt";
+        //
+        // ★★ 中文路径兼容（v3.9 关键修复）★★
+        // 原写法把绝对路径拼进命令行：
+        //     /c cd /d "D:\弹幕姬\bilibili-danmuji\" && "D:\弹幕姬\...\node.exe" server.js > log.txt
+        // 两个致命点：
+        //   ① cmd /c 的引号剥离规则（MSDN「cmd 的 /C 引号处理」）：命令行首个字符是引号且引号数≠2 时，
+        //      cmd 会剥掉首引号 + 删掉最后一个引号 —— 路径里的空格/中文让规则判定漂移，
+        //      cd 与 node 的参数会被吞掉，表现为"双击没反应 / 页面开了但功能全无"。
+        //   ② 路径本身含中文，还要经过 system 代码页(cp936) 与 UTF-8 的来回转换，属于不可控环节。
+        // 现在：WorkingDirectory 已指向项目目录，命令行改用【纯 ASCII 相对路径】，
+        // 并用外层再加一对引号把整条命令包住，让 cmd 走"剥首尾引号"的正确规则。
+        string args = "/c \"\"runtime\\node\\node.exe\" server.js > log.txt 2> log-err.txt\"";
         try
         {
             Process.Start(new ProcessStartInfo

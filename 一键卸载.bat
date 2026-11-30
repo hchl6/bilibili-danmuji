@@ -1,5 +1,13 @@
 @echo off
 title Uninstall Bilibili Danmaku Bot
+REM [v3.9] Project dir is taken from this script's own location - never hardcode a folder name.
+REM Old version hardcoded '*bilibili-danmuji*'. Once the project is renamed (e.g. to a Chinese
+REM folder name, or a friend extracts to D:\<chinese>\...), no process could be matched -> exe
+REM files inside runtime\ stay locked -> the folder cannot be fully deleted, leaving debris.
+REM Now the real path is passed to PowerShell through an environment variable.
+REM (Keep this file pure ASCII: Chinese bytes in a .bat can be mis-decoded by cmd's codepage
+REM  and may swallow the trailing CR, merging the next line into the comment.)
+set "BOTDIR=%~dp0"
 echo ==============================================
 echo   Uninstall Bilibili Danmaku Bot
 echo ==============================================
@@ -10,10 +18,13 @@ echo [1/4] Stopping bot processes...
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":3000" ^| findstr LISTEN') do (
   taskkill /F /PID %%P >nul 2>&1 && echo   Stopped server PID %%P
 )
-REM Kill every node/python whose command line contains this bot folder path
-REM (covers: vbs-hidden node, player.py, orphan processes) - otherwise the exe
-REM files inside runtime\ are locked and the folder cannot be fully deleted.
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter 'Name=''node.exe'' or Name=''python.exe''' | Where-Object { $_.CommandLine -like '*bilibili-danmuji*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host ('  Stopped ' + $_.Name + ' PID ' + $_.ProcessId) }"
+REM Kill every node/python belonging to THIS bot folder (covers: vbs-hidden node,
+REM player.py, orphan processes) - otherwise the exe files inside runtime\ are
+REM locked and the folder cannot be fully deleted.
+REM Match by ExecutablePath prefix first - most reliable, because node may be started with a
+REM relative path and its CommandLine then contains no absolute path. CommandLine is the fallback.
+REM Both are derived from $env:BOTDIR, so renaming the folder has no effect.
+powershell -NoProfile -Command "$d = $env:BOTDIR; Get-CimInstance Win32_Process -Filter 'Name=''node.exe'' or Name=''python.exe''' | Where-Object { ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase)) -or ($_.CommandLine -and $_.CommandLine.Contains($d)) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host ('  Stopped ' + $_.Name + ' PID ' + $_.ProcessId) }"
 REM Wait for file locks to release before deleting
 timeout /t 2 /nobreak >nul
 echo.
@@ -58,5 +69,9 @@ echo ==============================================
 timeout /t 2 /nobreak >nul
 REM Self-delete via PowerShell: wait 3s for this bat to exit, then Remove-Item
 REM with retry (in case a file is still locked, retry once after 2s).
-start "" powershell -NoProfile -Command "Start-Sleep 3; cd '%~dp0..'; Remove-Item -LiteralPath '%~dp0' -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep 2; Remove-Item -LiteralPath '%~dp0' -Recurse -Force -ErrorAction SilentlyContinue"
+REM [v3.9] Same treatment for the self-delete step: never splice %~dp0 into a command
+REM line, use $env:BOTDIR instead. The old form cd '%~dp0..' pushed a possibly-CJK path
+REM through powershell -Command, where a cp936/UTF-8 round trip can yield a non-existent
+REM path -> self-delete fails silently and the folder is still there afterwards.
+start "" powershell -NoProfile -Command "Start-Sleep 3; $d = $env:BOTDIR.TrimEnd('\'); Set-Location -LiteralPath (Split-Path -Parent $d); Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep 2; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue"
 exit /b 0

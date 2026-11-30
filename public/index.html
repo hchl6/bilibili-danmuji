@@ -26,6 +26,14 @@
   }
   header { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 8px; margin-bottom: 16px; }
   h1 { font-size: 20px; font-weight: 600; }
+  /* 版本徽标：一眼确认客户端是不是最新包（排查"包给对没"用；旧包此处空白） */
+  h1 .ver {
+    display: inline-block; font-size: 11px; font-weight: 500;
+    color: var(--accent); background: rgba(0,161,214,.12);
+    border: 1px solid rgba(0,161,214,.38); border-radius: 9px;
+    padding: 1px 7px; margin-left: 8px; vertical-align: middle;
+    letter-spacing: .3px; cursor: default;
+  }
   h2 { font-size: 14px; color: var(--accent); margin-bottom: 12px; font-weight: 600; }
   .status { padding: 4px 12px; border-radius: 12px; font-size: 13px; background: var(--card); border: 1px solid var(--border); color: var(--dim); }
   .status.on { color: var(--green); border-color: var(--green); }
@@ -123,11 +131,42 @@
     opacity: 0; visibility: hidden; transition: opacity .12s ease;
   }
   #tipbox.show { opacity: 1; visibility: visible; }
+
+  /* === 点歌机 === */
+  .mq-now {
+    display: flex; align-items: center; gap: 8px;
+    background: rgba(0,161,214,.1); border: 1px solid rgba(0,161,214,.35);
+    border-radius: 6px; padding: 7px 10px; margin-bottom: 8px;
+    font-size: 13px; min-width: 0;
+  }
+  .mq-now .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mq-now .by { color: var(--dim); font-size: 11px; flex: 0 0 auto; }
+  .mq-list { max-height: 168px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; }
+  .mq-list:empty { display: none; }
+  .mq-item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 9px; font-size: 12.5px; border-bottom: 1px solid var(--border);
+  }
+  .mq-item:last-child { border-bottom: none; }
+  .mq-item .pos { flex: 0 0 22px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .mq-item .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mq-item .by { color: var(--dim); font-size: 11px; flex: 0 0 auto; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mq-item .x { flex: 0 0 auto; cursor: pointer; color: var(--dim); padding: 0 3px; }
+  .mq-item .x:hover { color: var(--red); }
+  .mq-item.pri .pos { color: var(--orange); }
+  .mq-item.sel { background: rgba(0,161,214,.14); }
+  .mq-empty { color: var(--dim); font-size: 12px; padding: 8px 2px; }
+  .mq-stat { color: var(--dim); font-size: 12px; }
+  .mq-search-input { flex: 1; min-width: 0; }
+  .mq-mini { padding: 3px 7px !important; font-size: 12px !important; }
+  /* 权限矩阵里的勾选项：一行三个紧凑排开 */
+  .mp { display: inline-flex; align-items: center; gap: 3px; margin-right: 10px; white-space: nowrap; cursor: pointer; color: var(--dim); }
+  .mp input { width: auto !important; margin: 0; }
 </style>
 </head>
 <body>
 <header>
-  <h1>🗣️ B站语音弹幕姬</h1>
+  <h1>🗣️ B站语音弹幕姬<span class="ver" title="v5.5 · 2026-11-30 · 点歌机收口，并把 v5.1~v5.4.x 一次性发版：①缓存键加入源内唯一 ID（bvid/songmid/hash）→ 换了版本不再被旧缓存挡住，优先 UP 主才真生效；②慢 CDN 节点低速切换（开头 2 秒收不到 2MB 就换备用节点）→ 实测慢节点 14939ms 降到 1300ms；③新增点歌索引（关键词 → 上次选中的曲目）→ 同一首歌第二次点 1053ms 变 0ms；④缓存定时清理（6 小时一次，只清 music-cache，不动歌库）；⑤死代码清理 + 播放器启动防重入（原来会把旧播放器变孤儿抢音频设备）；⑥洛雪/酷我/酷狗暂存，点歌只走「本地歌库 + B站」两个源；⑦优先 UP 主名单（支持 JLRS* 星号通配）+ 五层排序（伴奏/翻唱沉底，先看是不是这首歌）；⑧连直播间时把 Cookie 同步给 B 站音源，优先 Hi-Res 无损（游客态最高 192K AAC）">v5.5</span></h1>
   <span id="status" class="status">未连接</span>
 </header>
 
@@ -161,6 +200,7 @@
     <div class="card">
       <h2>播报状态 <span class="queue" id="queueCount"></span></h2>
       <div id="nowPlaying">空闲</div>
+      <div id="dmHealth" style="margin-top:8px;font-size:12.5px;line-height:1.65;color:#8b93a7"></div>
     </div>
 
     <!-- 事件日志 -->
@@ -223,17 +263,39 @@
       <div class="row">
         <span class="lbl">引擎</span>
         <select id="engine">
-          <option value="edge" title="微软 Edge 云端语音 · 晓晓/云希等 7 个音色 · 24kHz 高品质（推荐）">edge在线（推荐）</option>
+          <option value="edge" title="微软 Edge 云端语音 · 14 个免费中文音色 · 24kHz 高品质 · 无限量（推荐）">edge在线（免费推荐）</option>
+          <option value="azure" title="微软 Azure 官方语音 · 48+ 中文音色（含四川/河南/山东/广西/东北话、吴语、粤语简体）· F0 免费层 50 万字符/月 · 需填 Key">Azure官方（音色最多）</option>
           <option value="sapi" title="Windows 本地语音 · 零依赖离线可用 · 秒响稳定但音质一般">系统内置</option>
         </select>
         <button id="btnTest" class="ghost">🔊 测试</button>
         <button id="btnCheck" class="ghost" title="逐项检测：播放进程 / 音频设备 / 晓晓合成 / B站网络 / 音量 / Cookie —— 没声音先点这个">🩺 体检</button>
       </div>
       <div id="engineDesc" class="engine-desc"></div>
+      <div id="azureBox" style="display:none">
+        <div class="row">
+          <span class="lbl">区域</span>
+          <input type="text" id="azureRegion" value="eastasia" style="width:130px" placeholder="eastasia">
+          <span class="info" data-tip="Azure 语音资源所在的区域代码（创建资源时选的）。常见：eastasia 香港 / southeastasia 新加坡 / eastus 美东。填错会 401 或 404。">?</span>
+        </div>
+        <div class="row">
+          <span class="lbl">密钥</span>
+          <input type="password" id="azureKey" style="flex:1;min-width:0" placeholder="粘贴 Azure 语音服务的「密钥1」" autocomplete="off">
+          <span class="info" data-tip="Azure 门户 → 语音服务资源 → 密钥和终结点 → 复制 KEY 1。只保存在本机浏览器的 localStorage，不上传、不写入 config.json、不进分享包。">?</span>
+        </div>
+        <div class="rule-row">
+          <span id="swAzureHighValue" class="sw"></span>
+          <span style="flex:1">仅礼物/SC/上舰用 Azure</span>
+          <span class="info" data-tip="F0 免费层每分钟只能合成 20 条。开启后把额度留给付费互动（礼物/醒目留言/上舰），普通弹幕走 edge 免费通道，基本撞不到限流。关闭则所有事件都用 Azure，弹幕密集时会自动降级 edge。点「测试」时永远试 Azure，方便确认通道通不通。">?</span>
+        </div>
+        <div class="tip" style="font-size:12px;line-height:1.7;color:#8b93a7;margin-top:2px">
+          F0 免费层：50 万字符/月、限流 20 次/60 秒。撞到限流会熔断一分钟（这段时间直接走 edge 不白等），到点自动恢复，不会哑。
+        </div>
+      </div>
       <div class="row" id="voiceRow">
         <span class="lbl">音色</span>
         <select id="voice"></select>
       </div>
+      <div id="voiceHint" class="tip" style="display:none;font-size:12px;line-height:1.7;color:#e6a23c;margin:-2px 0 6px"></div>
       <div id="eventVoiceSection">
         <div class="row" style="margin-top:2px">
           <span class="tip" style="flex:1">分事件音色（可选，默认全跟随上面音色）</span>
@@ -258,7 +320,8 @@
       <div class="row">
         <span class="lbl">音量</span>
         <input type="range" id="volume" min="0" max="100" value="50">
-        <span class="tip" id="volumeVal" style="width:44px;text-align:right">100%</span>
+        <input type="text" id="volumeNum" value="50" inputmode="numeric" style="width:52px;text-align:center" title="输入 0-100 的精确值，回车或点别处生效">
+        <span class="tip" style="width:12px">%</span>
       </div>
     </div>
   </div>
@@ -356,6 +419,143 @@
       </div>
       <div class="tip">OBS 添加「浏览器源」：粘贴刚复制的地址，勾选「透明背景」即可上屏</div>
     </div>
+
+    <!-- 点歌机 -->
+    <div class="card">
+      <h2>点歌机 <span class="info" data-tip="本地歌库点歌：把 mp3/flac/wav/ogg 丢进 save\music 文件夹就行（路径已锁定，重启服务或点「重新扫描」生效，目录不存在会自动创建）。面板或弹幕都能点歌。音乐独立进程播放，弹幕朗读时自动压低音乐音量（闪避），念完自动恢复。">?</span></h2>
+      <div class="row">
+        <span id="swMusic" class="sw"></span>
+        <span style="flex:1">开启点歌</span>
+        <span class="lbl" style="width:auto">音乐音量</span>
+        <input type="text" id="musicVolume" value="80" inputmode="numeric" style="width:56px;text-align:center">
+        <span style="color:var(--dim);font-size:12px">%</span>
+      </div>
+      <div class="row">
+        <span class="lbl">歌库</span>
+        <input type="text" id="musicDir" class="mq-search-input" placeholder="save\music（已锁定）" spellcheck="false" readonly style="color:var(--dim);cursor:default" title="本地点歌机已锁定到 save\music 文件夹。把音频放进去，然后点右边「重新扫描」；重启服务也会自动扫。">
+        <button id="btnMusicImport" class="ghost mq-mini" style="flex:0 0 auto" title="扫描 music 文件夹，把新丢进去的歌加入歌库">重新扫描</button>
+      </div>
+      <div class="row">
+        <span id="musicLibInfo" class="mq-stat" style="flex:1">歌库 0 首</span>
+        <button id="btnMusicClearLib" class="ghost mq-mini" style="flex:0 0 auto" title="清空歌库索引（不删硬盘上的文件）">清空歌库</button>
+      </div>
+      <div class="row">
+        <input type="text" id="musicSearch" class="mq-search-input" placeholder="搜歌名或歌手，回车搜" spellcheck="false">
+        <button id="btnMusicSearch" class="ghost mq-mini" style="flex:0 0 auto">搜</button>
+      </div>
+      <div id="musicResults" class="mq-list" style="margin-bottom:10px"></div>
+      <div id="musicNow" class="mq-now" style="display:none">
+        <span class="t" id="musicNowTitle"></span>
+        <span class="by" id="musicNowBy"></span>
+        <button id="btnMusicSkip" class="ghost mq-mini" style="flex:0 0 auto" title="跳到下一首">切歌</button>
+        <button id="btnMusicPause" class="ghost mq-mini" style="flex:0 0 auto" title="暂停 / 继续（暂停时从原位接着放，不会重头开始）">暂停</button>
+      </div>
+      <div class="row" style="margin-bottom:6px">
+        <span class="mq-stat" style="flex:1" id="musicQueueInfo">队列空闲</span>
+        <button id="btnMusicClearQueue" class="ghost mq-mini" style="flex:0 0 auto">清空队列</button>
+      </div>
+      <div id="musicQueue" class="mq-list"></div>
+      <div class="row" style="margin-top:14px;padding-top:10px;border-top:1px solid rgba(128,128,128,.25)">
+        <span id="swLocal" class="sw"></span>
+        <span style="flex:1" title="观众弹幕点歌先搜本地歌库。开＝先搜本地，没命中再去 B 站搜；关＝跳过本地直接搜 B 站（适合本地歌库空着、只用在线的情况，省掉一次没必要的搜索）。只影响弹幕点歌的搜索顺序，不影响面板上自己搜本地歌库、也不影响已经在放的本地歌。改完立即生效，不用重启。">本地歌库（先搜本地）</span>
+        <span class="mq-stat" style="flex:0 0 auto">即时生效</span>
+      </div>
+      <div class="row">
+        <span id="swMusicOnline" class="sw"></span>
+        <span style="flex:1" title="开启后搜 B 站视频的音频轨来点歌（本地歌库没的歌）。搜到的音频缓存到 save\music-cache。★改这个开关要重启服务才生效★　v5.4 起洛雪/酷我/酷狗那套已暂存，点歌只走「本地歌库 + B站」两个源。">B站点歌</span>
+        <span id="musicOnlineInfo" class="mq-stat" style="flex:0 0 auto">未开启</span>
+      </div>
+      <div class="row" style="margin-bottom:6px">
+        <span id="swDmFallback" class="sw"></span>
+        <span style="flex:1" title="观众弹幕点歌时（本地关了、或本地没找到）自动去 B 站搜并下载音频。顺序：B 站搜索 → 按「是不是这首歌 / 是否原曲 / 播放量」排序 → 前 5 条依次取流。v5.4 起洛雪那套已暂存，B 站是唯一在线源，取不到就是没找到。依赖上面的「B站点歌」总开关；总开关没开这个勾了也不生效。改完立即生效，不用重启">观众点歌搜B站</span>
+        <span class="mq-stat" style="flex:0 0 auto">即时生效</span>
+      </div>
+      <div class="row" style="margin-bottom:6px">
+        <span class="lbl" style="width:auto;flex:0 0 auto" title="填专门发高音质音乐的 UP 主名字。这些 UP 主的投稿在「确实是这首歌」的前提下排最前，取流时优先用它，音质更稳（JLRS-LeoFM 基本都稳定在 192K 档）。★支持星号通配★ JLRS* 会把整个矩阵号都算自家（LeoFM / jayfm / 日落fm）；只填 JLRS-LeoFM 就只认他一个。多个用逗号隔开，最多 5 个。留空 = 关闭，只按「是不是这首歌 + 播放量」排。改完立即生效，不用重启。">优先UP</span>
+        <input type="text" id="musicPreferUps" class="mq-search-input" value="JLRS*" placeholder="如 JLRS* 或 JLRS-LeoFM，留空=关闭" spellcheck="false">
+      </div>
+      <div class="row" id="onlineSearchRow" style="display:none">
+        <input type="text" id="onlineSearch" class="mq-search-input" placeholder="在线搜歌（歌名 或 歌名 歌手），回车搜" spellcheck="false">
+        <button id="btnOnlineSearch" class="ghost mq-mini" style="flex:0 0 auto">搜</button>
+      </div>
+      <div id="onlineResults" class="mq-list" style="margin-bottom:10px;display:none"></div>
+      <div class="row" id="onlineOps" style="display:none;margin-bottom:10px">
+        <span id="onlineSrcInfo" class="mq-stat" style="flex:1">音源脚本 0 个</span>
+        <button id="btnOnlineReload" class="ghost mq-mini" style="flex:0 0 auto" title="重扫 save\music-sources，新丢进去的脚本不用重启服务">重扫音源</button>
+        <button id="btnOnlineClean" class="ghost mq-mini" style="flex:0 0 auto" title="清掉过期的在线歌曲缓存（save\music-cache）">清缓存</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <span class="lbl" style="width:auto">冷却</span>
+        <input type="text" id="musicUserCooldown" value="120" inputmode="numeric" style="width:52px;text-align:center">
+        <span class="mq-stat">秒/人</span>
+        <span class="lbl" style="width:auto">限</span>
+        <input type="text" id="musicUserMax" value="1" inputmode="numeric" style="width:44px;text-align:center" title="每位观众同时最多占几首（正在播的那首也算），可设 1-10">
+        <span class="mq-stat">首/人</span>
+        <span class="lbl" style="width:auto">池</span>
+        <input type="text" id="musicQueueMax" value="20" inputmode="numeric" style="width:48px;text-align:center" title="点歌池总容量，最多 20 首">
+        <span class="mq-stat">首</span>
+      </div>
+      <div class="row" style="margin-top:10px;align-items:flex-start">
+        <span class="lbl" style="width:auto;padding-top:3px">操作权限</span>
+        <div style="flex:1;font-size:12px;line-height:1.9">
+          <div style="display:grid;grid-template-columns:52px 1fr;gap:0 8px;align-items:center">
+            <span style="color:var(--dim)">点歌</span>
+            <span>
+              <label class="mp" title="默认三个全勾：保持「所有人都能点歌」的原状，想限制就取消对应勾选"><input type="checkbox" id="musicPermAddAdmin" checked>房管</label>
+              <label class="mp"><input type="checkbox" id="musicPermAddFan" checked>粉丝</label>
+              <label class="mp"><input type="checkbox" id="musicPermAddGuest" checked>非粉丝</label>
+              <span class="info" data-tip="点歌+歌名">?</span>
+            </span>
+            <span style="color:var(--dim)">切歌</span>
+            <span>
+              <label class="mp"><input type="checkbox" id="musicPermSkipAdmin" checked>房管</label>
+              <label class="mp"><input type="checkbox" id="musicPermSkipFan">粉丝</label>
+              <label class="mp"><input type="checkbox" id="musicPermSkipGuest">非粉丝</label>
+              <span class="info" data-tip="切歌">?</span>
+            </span>
+            <span style="color:var(--dim)">暂停播放</span>
+            <span>
+              <label class="mp"><input type="checkbox" id="musicPermPauseAdmin" checked>房管</label>
+              <label class="mp"><input type="checkbox" id="musicPermPauseFan">粉丝</label>
+              <label class="mp"><input type="checkbox" id="musicPermPauseGuest">非粉丝</label>
+              <span class="info" data-tip="暂停音乐、播放音乐">?</span>
+            </span>
+            <span style="color:var(--dim)">清空队列</span>
+            <span>
+              <label class="mp"><input type="checkbox" id="musicPermClearAdmin" checked>房管</label>
+              <label class="mp"><input type="checkbox" id="musicPermClearFan">粉丝</label>
+              <label class="mp"><input type="checkbox" id="musicPermClearGuest">非粉丝</label>
+              <span class="info" data-tip="清空队列">?</span>
+            </span>
+            <span style="color:var(--dim)">调音量</span>
+            <span>
+              <label class="mp"><input type="checkbox" id="musicPermVolumeAdmin" checked>房管</label>
+              <label class="mp"><input type="checkbox" id="musicPermVolumeFan">粉丝</label>
+              <label class="mp"><input type="checkbox" id="musicPermVolumeGuest">非粉丝</label>
+              <span class="info" data-tip="音量50、音乐大声点、音乐小声点">?</span>
+            </span>
+          </div>
+        </div>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <span class="lbl" style="width:auto">面板口令</span>
+        <input type="text" id="musicOpPassword" class="mq-search-input" placeholder="留空 = 其他设备不能操作点歌机" spellcheck="false">
+      </div>
+      <div class="row" style="margin-top:8px;display:flex;gap:18px;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;color:var(--dim)" title="点歌成功、切歌、暂停、音量调整、查询队列等提示是否念出来">
+          <input type="checkbox" id="musicTtsOk" checked style="width:auto"> 成功提示音
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;color:var(--dim)" title="没找到这首歌、点歌冷却中、队列满了、没有操作权限等失败提示是否念出来（觉得吵可以单独关掉这个）">
+          <input type="checkbox" id="musicTtsFail" checked style="width:auto"> 失败提示音
+        </label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;color:var(--dim)" title="勾上后同一首歌可以重复点，包括正在放的那首。注意：每人上限仍然生效（正在放的那首也占一个名额），想让观众循环点同一首要把「每人上限」调大。">
+          <input type="checkbox" id="musicAllowSameSong" style="width:auto"> 允许相同歌曲
+        </label>
+      </div>
+      <div class="tip">导入是手动指定文件夹（不扫全盘）。支持 mp3 / flac / wav / ogg，文件名按「歌手 - 歌名」最易搜。</div>
+    </div>
   </div>
 </div>
 <!-- 扫码登录弹层 -->
@@ -383,7 +583,7 @@
 <div id="tipbox"></div>
 
 <script>
-if (window.console && console.info) console.info('ui/panel v3.4 · dm-2609-7A3F');
+if (window.console && console.info) console.info('ui/panel v5.5 · dm-2611-30A');
 // 内嵌兜底音色表：权威数据源是服务端 voices.json（经 /api/voices 下发），此处仅保证接口失败时页面可用
 let VOICES = ['晓晓(女·普通话)', '晓伊(女·活泼)', '云希(男·普通话)', '云健(男·沉稳)', '云扬(男·新闻)'];
 const $ = id => document.getElementById(id);
@@ -418,19 +618,256 @@ function setSpeakEnd() {
   document.title = 'B站语音弹幕姬';
 }
 
+// ---- 链路健康度显示 ----
+// 目的：解决最常见的误判——"连上了却一条弹幕都没有，到底是房间没人说话，还是程序坏了？"
+// 服务端每 5 秒推 dmStats（在任何过滤之前统计的协议层原始计数），这里翻译成人话。
+function fmtAgo(ms) {
+  const s = Math.floor(Number(ms) / 1000);
+  if (!isFinite(s) || s < 0) return '—';
+  if (s < 60) return s + ' 秒前';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' 分钟前';
+  return Math.floor(m / 60) + ' 小时前';
+}
+function renderDmHealth(m) {
+  const el = $('dmHealth');
+  if (!el) return;
+  if (m && m.stopped) { el.textContent = ''; return; }
+  const sec = Number(m && m.onlineSec) || 0;
+  const dm = Number(m && m.danmaku) || 0;
+  const tot = Number(m && m.total) || 0;
+  const dur = sec >= 60 ? Math.floor(sec / 60) + ' 分钟' : sec + ' 秒';
+  let color = '#8b93a7';
+  let text;
+  if (dm > 0) {
+    color = '#4ade80';
+    text = '已监听 ' + dur + ' · 本场收到 ' + dm + ' 条弹幕（最后一条 ' + fmtAgo(m.lastAgoMs) + '）';
+  } else if (tot > 0) {
+    color = '#fbbf24';
+    text = '已监听 ' + dur + ' · 通道正常（收到 ' + tot + ' 条其他事件），但还没人发弹幕';
+  } else if (sec < 30) {
+    text = '正在监听…（已 ' + dur + '）';
+  } else {
+    color = '#fbbf24';
+    text = '已监听 ' + dur + '，协议层一条消息都没收到 —— 多半是直播间没人说话或未开播；若确定有人发言，把「导出日志」发给作者';
+  }
+  el.style.color = color;
+  el.textContent = text;
+}
+
 // ---- WebSocket（自动重连 + 心跳保活） ----
 let ws = null;
 let wsReconnectTimer = null;
 let wsPingTimer = null;
+
+// ================= 点歌机 =================
+let musicLibTotal = 0;
+let musicLastStatus = null;
+
+// 歌名/歌手来自文件名，可能含 & < > " ' → 必须转义，否则 innerHTML 会被撑破（XSS）
+function mqEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function musicSetLibraryInfo(total) {
+  musicLibTotal = total || 0;
+  $('musicLibInfo').textContent = `歌库 ${musicLibTotal} 首`;
+}
+
+function renderMusicStatus(st) {
+  if (!st) return;
+  musicLastStatus = st;
+  musicSetLibraryInfo(st.libraryCount || 0);
+  // 锁定目录的绝对路径由服务端下发，回填到那个只读输入框里 ——
+  // 让主播一眼看到"歌到底该放哪"，而不是去猜程序装在哪了。
+  if (st.dir && $('musicDir')) $('musicDir').value = st.dir;
+  // 正在播放
+  const now = $('musicNow');
+  if (st.current) {
+    now.style.display = 'flex';
+    const title = st.current.title || '';
+    const artist = st.current.artist || '';
+    $('musicNowTitle').textContent = title;
+    $('musicNowTitle').title = artist ? title + ' - ' + artist : title;
+    $('musicNowBy').textContent = st.current.uname ? ('← ' + st.current.uname) : '';
+  } else {
+    now.style.display = 'none';
+  }
+  // 暂停/播放按钮：按实际状态切文案（暂停中显示「播放」），没在放歌时禁用
+  const pbtn = $('btnMusicPause');
+  if (pbtn) {
+    const paused = !!st.paused;
+    pbtn.textContent = paused ? '播放' : '暂停';
+    pbtn.classList.toggle('on', paused);
+    pbtn.disabled = !st.current;
+  }
+  // 等待队列
+  const q = st.queue || [];
+  $('musicQueueInfo').textContent = q.length ? `队列 ${q.length} 首` : '队列空闲';
+  if (!q.length) {
+    $('musicQueue').innerHTML = '';
+  } else {
+    $('musicQueue').innerHTML = q.map(it => {
+      const t = mqEsc(it.title);
+      const a = mqEsc(it.artist || '');
+      return `<div class="mq-item${it.priority ? ' pri' : ''}">
+        <span class="pos">${it.pos}</span>
+        <span class="t" title="${t}${a ? ' - ' + a : ''}">${t}</span>
+        <span class="by">${mqEsc(it.uname || '')}</span>
+        <span class="x" data-del="${it.pos}" title="移出队列">✕</span>
+      </div>`;
+    }).join('');
+  }
+}
+
+function renderMusicResults(tracks, kw) {
+  const box = $('musicResults');
+  if (!tracks || !tracks.length) {
+    box.innerHTML = `<div class="mq-empty">${kw ? '没有搜到「' + mqEsc(kw) + '」' : '输入歌名或歌手搜索'}</div>`;
+    return;
+  }
+  box.innerHTML = tracks.map(t => {
+    const title = mqEsc(t.title);
+    const a = mqEsc(t.artist || '');
+    return `<div class="mq-item">
+      <span class="t" title="${title}${a ? ' - ' + a : ''}">${title}</span>
+      <span class="by">${a}</span>
+      <span class="x" data-add="${mqEsc(t.id)}" style="color:var(--accent)" title="加入队列（排到队尾）">＋</span>
+    </div>`;
+  }).join('');
+}
+
+// ---------------- 在线点歌（v5.2）----------------
+// 在线搜索结果缓存在前端：点「＋」时把选中的那条原样回传给服务端，
+// 省掉服务端再搜一遍（也保证点的就是用户看到的那首）。
+let onlineCache = [];
+
+function fmtDur(sec) {
+  const s = Number(sec) || 0;
+  if (!s) return '';
+  return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+}
+
+function renderOnlineStatus(st) {
+  const on = !!(st && st.enabled);
+  $('musicOnlineInfo').textContent = on ? '已开启' : '未开启';
+  $('onlineSearchRow').style.display = on ? '' : 'none';
+  $('onlineOps').style.display = on ? '' : 'none';
+  if (!on) {
+    $('onlineResults').style.display = 'none';
+    $('onlineSrcInfo').textContent = '未开启';
+    return;
+  }
+  const srcs = st.sources || [];
+  const ready = srcs.filter(s => s.status === 'ready').length;
+  const cacheFiles = (st.cache && st.cache.files) || 0;
+  const cacheMB = ((st.cache && st.cache.bytes) || 0) / 1048576;
+  // B 站源显示：v5.4 起它是**唯一**在线源（洛雪暂存了），得让少爷一眼看出它活没活
+  const bili = st.bili && st.bili.ok ? `B站 ${st.bili.minSec}~${st.bili.maxSec}s` : 'B站 未启用';
+  // ★v5.4★ srcs 为空有两种情况：真没放脚本、或者洛雪被暂存了（LX_PAUSED）。
+  // 不能一律说"没有音源脚本"—— 那是误导，少爷会以为脚本丢了。
+  const lxLine = srcs.length ? `音源 ${ready}/${srcs.length}` : '洛雪已暂存';
+  $('onlineSrcInfo').textContent = `${lxLine} · ${bili} · 缓存 ${cacheFiles} 首 ${cacheMB.toFixed(0)}MB`;
+  $('onlineSrcInfo').title = (srcs.length
+    ? srcs.map(s => `${s.name || s.id} [${s.status}]${s.sources && s.sources.length ? ' ' + s.sources.join(',') : ''}${s.lastError ? ' · ' + s.lastError : ''}`).join('\n')
+    : '洛雪方案已暂存（server.js 的 LX_PAUSED=true）：保存的音频脚本还在 save\\music-sources，只是不再启动。想恢复改成 false。')
+    + (st.bili && st.bili.ok
+      ? '\n\nB 站源：可用（搜视频音频轨，时长筛 ' + st.bili.minSec + '~' + st.bili.maxSec + ' 秒）'
+      : '\n\nB 站源：未启用');
+}
+
+function renderOnlineResults(list, kw) {
+  const box = $('onlineResults');
+  box.style.display = '';
+  if (!list || !list.length) {
+    box.innerHTML = `<div class="mq-empty">${kw ? '在线没搜到「' + mqEsc(kw) + '」' : '输入歌名搜索'}</div>`;
+    onlineCache = [];
+    return;
+  }
+  box.innerHTML = list.map((t, i) => {
+    const title = mqEsc(t.name);
+    const by = mqEsc(t.singer || '');
+    const d = fmtDur(t.duration);
+    const tag = t.source === 'kg' ? '酷狗'
+      : t.source === 'kw' ? '酷我'
+        : t.source === 'bili' ? 'B站' : mqEsc(t.source);
+    return `<div class="mq-item">
+      <span class="t" title="${title}${by ? ' - ' + by : ''}">${title}${d ? ' <span style="color:var(--dim);font-size:11px">' + d + '</span>' : ''}</span>
+      <span class="by">${by}<span style="color:var(--dim);font-size:11px"> · ${tag}</span></span>
+      <span class="x" data-online="${i}" style="color:var(--accent)" title="点这首（要先把整首下载下来，通常几秒）">＋</span>
+    </div>`;
+  }).join('');
+  onlineCache = list;
+}
+
+function handleMusicResult(msg) {
+  if (msg.action === 'import') {
+    if (msg.ok) {
+      addLog('info', `🎵 导入歌库：新增 ${msg.added} 首，跳过 ${msg.skipped} 首，共 ${msg.total} 首`);
+      musicSetLibraryInfo(msg.total || 0);
+    } else {
+      addLog('err', '导入歌库失败：' + (msg.reason || '未知原因'));
+    }
+  } else if (msg.action === 'onlineSearch') {
+    if (msg.ok) {
+      addLog('info', `🌐 在线搜到 ${msg.results.length} 首`);
+      renderOnlineResults(msg.results, msg.kw);
+    } else {
+      addLog('err', '在线搜索失败：' + (msg.reason || '未知原因'));
+      renderOnlineResults([], msg.kw);
+    }
+  } else if (msg.action === 'onlineEnqueue') {
+    if (msg.ok) {
+      addLog('info', `🌐 在线点歌成功：${msg.track ? msg.track.title : ''}${msg.cached ? '（缓存命中）' : ''} 用时 ${msg.totalMs || 0}ms`);
+      mqSend({ type: 'musicStatus' });
+    } else {
+      addLog('err', '在线点歌失败：' + (msg.reason || '未知原因'));
+    }
+  } else if (msg.action === 'onlineCleanCache') {
+    if (msg.ok) {
+      addLog('info', `🧹 缓存已清理：删除 ${msg.removed} 个，剩 ${msg.kept} 个`);
+      mqSend({ type: 'musicOnlineStatus' });
+    } else addLog('err', '清缓存失败：' + (msg.reason || '未知原因'));
+  } else if (msg.action === 'onlineReload') {
+    if (msg.ok) {
+      addLog('info', `🔄 音源重扫完成，新增 ${(msg.added || []).length} 个`);
+      if (msg.status) renderOnlineStatus(msg.status);
+    } else addLog('err', '重扫音源失败：' + (msg.reason || '未知原因'));
+  } else if (msg.action === 'enqueue') {
+    if (msg.ok) addLog('info', `🎵 已点歌（队列第 ${msg.position} 位）`);
+    else addLog('err', '点歌失败：' + (msg.reason || '未知原因'));
+  } else if (msg.action === 'volume') {
+    // 静默：音量是高频操作，不写日志免得刷屏
+  }
+}
+
+function mqSend(obj) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) { addLog('err', '与服务未连接，操作失败'); return false; }
+  // 面板口令：本机操作服务端直接放行（不看这个字段）；
+  // 局域网/其他设备做写操作时必须带对，否则服务端会回 denied
+  if (obj && typeof obj === 'object' && $('musicOpPassword')) {
+    obj.pwd = $('musicOpPassword').value.trim();
+  }
+  ws.send(JSON.stringify(obj));
+  return true;
+}
 
 function connectWs() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   ws = new WebSocket('ws://' + location.host);
   ws.onopen = () => {
     addLog('info', '已连接到弹幕姬服务');
-    // 恢复本地保存的全部设置（引擎/音色/语速/音调/音量/防刷屏/朗读开关），并同步服务端
+    // ★只恢复本机私有项（cookie / azureKey / 面板口令 / 屏蔽词），不把整套设置上传★
+    // 以前这里紧接着调 sendConfig()，等于每台设备一打开面板就把自己 localStorage 那套
+    // 全量推给服务端 → 多设备时"谁最后连上谁说了算"，电脑上调好的设置会被手机一开就冲掉。
+    // 现在以服务端 config.json 为唯一权威：这里只填本机私有字段（它们本来就不落盘、各设备独立），
+    // 其余设置等服务端 cfg 广播到达后由 applyCfg() 回填。
+    // 顺序有保证：WebSocket 的 open 事件一定先于 message 事件，所以 applyCfg 一定是后手。
     loadSettings();
-    sendConfig();
+    // 点歌机：拉一次状态和歌库数量（刷新页面后恢复显示）
+    ws.send(JSON.stringify({ type: 'musicStatus' }));
+    ws.send(JSON.stringify({ type: 'musicList' }));
+    ws.send(JSON.stringify({ type: 'musicOnlineStatus' }));   // 在线音源状态（脚本就绪数/缓存占用）
     // 心跳保活：每 25 秒发一次 ping，防空闲断连
     clearInterval(wsPingTimer);
     wsPingTimer = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' })); }, 25000);
@@ -478,6 +915,8 @@ function connectWs() {
       setStatus(map[msg.state] || msg.msg || msg.state, msg.state === 'connected');
       if (msg.msg && msg.state !== 'idle') $('roomInfo').textContent = msg.msg;
       if (msg.state === 'connected') addLog('info', '✅ 已连接，开始监听弹幕');
+      // 断开/异常时清掉健康度行（否则会残留上一次的"已监听 x 分钟"）
+      if (['idle', 'disconnected', 'error'].includes(msg.state) && $('dmHealth')) { $('dmHealth').textContent = ''; }
     } else if (msg.type === 'error') {
       addLog('err', '⚠️ ' + msg.msg);
     } else if (msg.type === 'suppressed') {
@@ -488,12 +927,25 @@ function connectWs() {
     } else if (msg.type === 'queue') {
       // 服务端推送的合成队列长度（晓晓正在排队的弹幕数）
       $('queueCount').textContent = msg.count > 0 ? `待播 ${msg.count} 条` : '';
+    } else if (msg.type === 'musicStatus') {
+      renderMusicStatus(msg.status);
+    } else if (msg.type === 'musicOnlineStatus') {
+      renderOnlineStatus(msg.status);
+    } else if (msg.type === 'musicList') {
+      musicSetLibraryInfo(msg.total || 0);
+    } else if (msg.type === 'musicSearchResult') {
+      renderMusicResults(msg.tracks || [], msg.kw || '');
+    } else if (msg.type === 'musicResult') {
+      handleMusicResult(msg);
+    } else if (msg.type === 'dmStats') {
+      renderDmHealth(msg);
     } else if (msg.type === 'roomStats') {
       // 房间元数据（在线/看过/赞）——【合并】只更新非 null 字段，不能整个覆盖
       // （否则 30 秒刷新会把 ws 实时拿到的"赞"冲掉变成 --）
       const s = msg.stats || {};
       if (!window._roomStatsCache) window._roomStatsCache = {};
       if (s.online != null) window._roomStatsCache.online = s.online;
+      if (s.popularity != null) window._roomStatsCache.popularity = s.popularity;
       if (s.view != null && !window._roomStatsViewFromWs) window._roomStatsCache.view = s.view;
       if (s.like != null) window._roomStatsCache.like = s.like;
       if (s.attention != null) window._roomStatsCache.attention = s.attention;
@@ -523,6 +975,9 @@ connectWs();
 // 全部设置统一保存到 localStorage（刷新/重连自动恢复）
 function saveSettings() {
   localStorage.setItem('dmj_engine', $('engine').value);
+  // Azure 区域/密钥只存本机浏览器（服务端 SENSITIVE_FIELDS 已排除，不进 config.json、不进分享包）
+  localStorage.setItem('dmj_azureRegion', $('azureRegion') ? $('azureRegion').value.trim() : '');
+  localStorage.setItem('dmj_azureKey', $('azureKey') ? $('azureKey').value.trim() : '');
   localStorage.setItem('dmj_voice', $('voice').value);
   localStorage.setItem('dmj_rate', $('rate').value);
   localStorage.setItem('dmj_pitch', $('pitch').value);
@@ -541,11 +996,16 @@ function saveSettings() {
   localStorage.setItem('dmj_blockWords', JSON.stringify(window._blockWordsList || [])); // 屏蔽词数组（之前漏保存，刷新就丢）
   ['readDanmaku','readEnter','readUsername','onlyGuardEnter','readGift','readSC','readGuard'].forEach(id => localStorage.setItem('dmj_' + id, $(id).checked ? '1' : '0'));
   // 过滤规则开关（sw 类：on class 表示开）
-  ['swFilterEmpty','swFilterEmoji','swReadFollowOnly','swReadFollowing','swPriorityGift'].forEach(id => localStorage.setItem('dmj_' + id, $(id).classList.contains('on') ? '1' : '0'));
+  ['swFilterEmpty','swFilterEmoji','swReadFollowOnly','swReadFollowing','swPriorityGift','swAzureHighValue'].forEach(id => localStorage.setItem('dmj_' + id, $(id).classList.contains('on') ? '1' : '0'));
 }
 function loadSettings() {
   const engine = localStorage.getItem('dmj_engine');
-  if (engine === 'edge' || engine === 'sapi') $('engine').value = engine;
+  if (engine === 'edge' || engine === 'sapi' || engine === 'azure') $('engine').value = engine;
+  // Azure 区域/密钥从本机浏览器恢复（服务端不存这两项）
+  const azRegion = localStorage.getItem('dmj_azureRegion');
+  if (azRegion && $('azureRegion')) $('azureRegion').value = azRegion;
+  const azKey = localStorage.getItem('dmj_azureKey');
+  if (azKey && $('azureKey')) $('azureKey').value = azKey;
   const voice = localStorage.getItem('dmj_voice');
   if (voice) $('voice').value = voice;
   const dmMode = localStorage.getItem('dmj_danmakuMode');
@@ -567,7 +1027,7 @@ function loadSettings() {
     if (v !== null) $(id).checked = v === '1';
   });
   // 过滤规则开关回显（无存档时保持 HTML 默认 on/off）
-  ['swFilterEmpty','swFilterEmoji','swReadFollowOnly','swReadFollowing','swPriorityGift'].forEach(id => {
+  ['swFilterEmpty','swFilterEmoji','swReadFollowOnly','swReadFollowing','swPriorityGift','swAzureHighValue'].forEach(id => {
     const v = localStorage.getItem('dmj_' + id);
     if (v !== null) $(id).classList.toggle('on', v === '1');
   });
@@ -580,7 +1040,7 @@ function loadSettings() {
   syncEngineUI();
   $('rateVal').textContent = $('rate').value + '%';
   $('pitchVal').textContent = $('pitch').value + 'Hz';
-  $('volumeVal').textContent = $('volume').value + '%';
+  $('volumeNum').value = $('volume').value;
 }
 // 屏蔽词列表渲染（每个标签带"×"删除按钮）
 // 屏蔽词自定义下拉：折叠态显示第一个词，展开最多 5 行 + 滚动，Ctrl/Shift 多选批量删
@@ -631,26 +1091,69 @@ function addBlockWord() {
   sendConfig();
   saveSettings();
 }
-function removeBlockWord(w) {
-  const i = window._blockWordsList.indexOf(w);
-  if (i < 0) return;
-  window._blockWordsList.splice(i, 1);
-  dd.sel.delete(w);
-  renderBlockWords();
-  sendConfig();
-  saveSettings();
-}
-// 引擎切换：sapi 时隐藏晓晓音色选择 + 显示引擎说明
+// 引擎切换：sapi 时隐藏音色选择；azure 时显示 Key/区域配置；音色表随引擎切换
 const ENGINE_DESC = {
-  'edge': '🔊 edge在线（推荐）——微软 Edge 云端语音\n· 音色：晓晓 / 晓伊 / 云希 / 云健 / 云扬 等 5 个高品质音色\n· 24kHz 高清音质，声音自然甜美\n· 需要联网（免费）',
+  'edge': '🔊 edge在线（免费推荐）—— 微软 Edge 云端语音\n· 音色：14 个免费中文音色（晓晓 / 晓伊 / 云希 / 云健 / 云扬 / 云夏 + 东北 / 陕西 / 粤语 / 台湾）\n· 24kHz 高清，无限量，零配置，需要联网',
+  'azure': '🔷 Azure官方 —— 微软 Azure 语音服务\n· 音色：48 个中文音色，含四川 / 河南 / 山东 / 广西 / 东北话、吴语、粤语简体\n· F0 免费层 50 万字符/月（永不过期），限流 20 次/60 秒\n· 撞到限流或断网会自动熔断一段时间，这期间直接走 edge 不白等，到点自动恢复，不会哑\n· 可勾选「仅礼物/SC/上舰用 Azure」，把额度留给付费互动\n· 需要填 Key（只存本机浏览器，不上传、不进分享包）',
   'sapi': '🔈 系统内置 —— Windows 本地语音\n· 零依赖、离线可用，永不哑巴\n· 秒响稳定（约 1.5 秒启动）\n· 音质一般（系统默认语音）'
 };
+
+// 音色表按引擎切换（Edge 14 个 / Azure 48 个）。
+// 为什么要切：Azure 独有的四川话等音色在 Edge 表里不存在，如果不切表让用户在 Edge 下选了，
+// 合成会直接失败（只能靠兜底），体验是"选了没反应"。
+let voiceTableEngine = 'edge';
+function loadVoiceTable(engine) {
+  const e = engine || 'edge';
+  if (e === 'sapi') return;            // sapi 无音色概念
+  if (voiceTableEngine === e) return;  // 已经是该引擎的音色表
+  fetch('/api/voices?engine=' + e)
+    .then(r => r.ok ? r.json() : null)
+    .then(list => {
+      if (!Array.isArray(list) || !list.length) return;
+      VOICES = list;
+      voiceTableEngine = e;
+      rebuildVoiceOptions();
+      // 重建后按 localStorage 保存的选择恢复：
+      // applyCfg 里会先设 engine 再设 voice，那时 VOICES 可能还是旧引擎的表 → 值落空被回退，这里补回来
+      const saved = localStorage.getItem('dmj_voice');
+      if (saved && VOICES.includes(saved)) {
+        $('voice').value = saved;
+        if (typeof ws !== 'undefined' && ws && ws.readyState === WebSocket.OPEN) sendConfig();
+      }
+    })
+    .catch(() => { /* 拉不到就保持现有表，不影响播报 */ });
+}
+
+// 没填 Azure Key 时的提醒。
+// 为什么必须有：Edge 免费通道只有 14 个音色，Azure 独有的方言（四川/河南/山东/广西话、
+// 吴语、粤语简体）在 Edge 里压根不存在，降级后 pickEdgeVoice 只能回落成普通话 ——
+// 用户听到的是「选了四川话，念出来还是普通话」，会误判成「切换没反应 / 功能坏了」。
+// 实际上不是没切成功，是缺 Key。
+function updateVoiceHint() {
+  const el = $('voiceHint');
+  if (!el) return;
+  const eng = $('engine').value;
+  const hasKey = $('azureKey') && $('azureKey').value.trim();
+  if (eng === 'azure' && !hasKey) {
+    el.style.display = '';
+    el.textContent = '⚠️ 还没填 Azure Key：现在所有播报都会走 edge 免费通道。'
+      + 'Azure 独有音色（四川 / 河南 / 山东 / 广西话、吴语、粤语简体）不会生效，'
+      + '测试和播报听起来都还是普通话音色 —— 不是没切成功，是缺 Key。';
+  } else {
+    el.style.display = 'none';
+  }
+}
+
 function syncEngineUI() {
-  $('voiceRow').style.display = $('engine').value === 'sapi' ? 'none' : '';
-  const evs = $('eventVoiceSection'); // 分事件音色仅 edge 引擎有意义，sapi 时一并隐藏
-  if (evs) evs.style.display = $('engine').value === 'sapi' ? 'none' : '';
+  const eng = $('engine').value;
+  $('voiceRow').style.display = eng === 'sapi' ? 'none' : '';
+  const evs = $('eventVoiceSection'); // 分事件音色仅在线引擎有意义，sapi 时一并隐藏
+  if (evs) evs.style.display = eng === 'sapi' ? 'none' : '';
+  if ($('azureBox')) $('azureBox').style.display = eng === 'azure' ? '' : 'none';
   const desc = $('engineDesc');
-  if (desc) desc.textContent = ENGINE_DESC[$('engine').value] || '';
+  if (desc) desc.textContent = ENGINE_DESC[eng] || '';
+  updateVoiceHint();
+  loadVoiceTable(eng);
 }
 function sendConfig() {
   const dwRaw = parseInt($('dedupWindow').value);
@@ -665,7 +1168,9 @@ function sendConfig() {
   // 进场昵称长度：1-20 整数（B站昵称上限20字，V2协议给完整昵称）；非法兜底 20
   const enmRaw = parseInt($('enterNameMax').value);
   const enterNameMax = (!isNaN(enmRaw) && enmRaw >= 1 && enmRaw <= 20) ? enmRaw : 20;
-  ws.send(JSON.stringify({ type: 'config', cfg: {
+  // ★走 mqSend 而不是裸 ws.send★ 它会自动带上本机口令，服务端把 'config' 纳入
+  // 鉴权后（PANEL_OP_TYPES），远端设备填对口令才能改配置；本机 127.0.0.1 一律放行
+  mqSend({ type: 'config', cfg: {
     readDanmaku: $('readDanmaku').checked,
     readEnter: $('readEnter').checked,
     readUsername: $('readUsername').checked,
@@ -686,7 +1191,44 @@ function sendConfig() {
     readFollowOnly: $('swReadFollowOnly').classList.contains('on'),  // 仅朗读粉丝牌/房管（舰长上舰必有牌自动包含）
     readFollowing: $('swReadFollowing').classList.contains('on'),    // 仅朗读关注（粉丝列表每 2 分钟刷新，取关生效最长延迟 ~2 分钟）
     priorityGift: $('swPriorityGift').classList.contains('on'),      // 打赏插队（礼物/SC/上舰优先念）
+    // ---- 点歌机（服务端有兜底：非法值一律拉回默认）----
+    musicEnabled: $('swMusic').classList.contains('on'),
+    musicVolume: parseInt($('musicVolume').value) || 0,
+    musicUserCooldown: parseInt($('musicUserCooldown').value) || 0,
+    musicUserMax: parseInt($('musicUserMax').value) || 1,
+    musicQueueMax: parseInt($('musicQueueMax').value) || 20,
+    musicTtsOk: $('musicTtsOk').checked,       // 成功类提示音（点歌成功/切歌/暂停/音量…）
+    musicTtsFail: $('musicTtsFail').checked,   // 失败类提示音（没找到/冷却中/队列满/没权限…）
+    musicAllowSameSong: $('musicAllowSameSong').checked,   // 允许相同歌曲（含正在放的那首）
+    // 在线点歌开关（v5.2）：改完要重启服务才生效（音源脚本子进程在启动时拉起）
+    musicLocalEnabled: $('swLocal') ? $('swLocal').classList.contains('on') : true,
+    musicOnlineEnabled: $('swMusicOnline').classList.contains('on'),
+    musicDmOnlineFallback: $('swDmFallback') ? $('swDmFallback').classList.contains('on') : true,
+    // 优先 UP 主（v5.4.x）：点歌时先把这些 UP 主的投稿顶上来（音质更稳）。留空=关闭
+    musicPreferUps: $('musicPreferUps') ? $('musicPreferUps').value.trim() : '',
+    // 操作权限矩阵：勾上谁谁有权限（房管 / 关注了主播的粉丝 / 其他人）
+    musicPermAdd: {
+      admin: $('musicPermAddAdmin').checked, fan: $('musicPermAddFan').checked, guest: $('musicPermAddGuest').checked,
+    },
+    musicPermSkip: {
+      admin: $('musicPermSkipAdmin').checked, fan: $('musicPermSkipFan').checked, guest: $('musicPermSkipGuest').checked,
+    },
+    musicPermPause: {
+      admin: $('musicPermPauseAdmin').checked, fan: $('musicPermPauseFan').checked, guest: $('musicPermPauseGuest').checked,
+    },
+    musicPermClear: {
+      admin: $('musicPermClearAdmin').checked, fan: $('musicPermClearFan').checked, guest: $('musicPermClearGuest').checked,
+    },
+    musicPermVolume: {
+      admin: $('musicPermVolumeAdmin').checked, fan: $('musicPermVolumeFan').checked, guest: $('musicPermVolumeGuest').checked,
+    },
+    // 面板口令（服务端列入不落盘字段，只在内存 + 浏览器 localStorage）
+    musicOpPassword: $('musicOpPassword').value.trim(),
     engine: $('engine').value,
+    // Azure 凭据只经 WebSocket 下发给本机服务端使用，服务端 SENSITIVE_FIELDS 里已排除，不写 config.json
+    azureRegion: (($('azureRegion') && $('azureRegion').value.trim()) || 'eastasia'),
+    azureKey: ($('azureKey') ? $('azureKey').value.trim() : ''),
+    azureHighValueOnly: $('swAzureHighValue').classList.contains('on'), // Azure 额度分级：只给礼物/SC/上舰用
     voice: $('voice').value,
     voiceDanmaku: $('voiceDanmaku').value, // 分事件音色（''=跟随默认音色）
     voiceEnter: $('voiceEnter').value,
@@ -701,7 +1243,7 @@ function sendConfig() {
     danmakuColor: $('danmakuColor').value,                         // 弹幕固定颜色（随机颜色关闭时生效）
     danmakuRandomColor: $('swDanmakuRandom').classList.contains('on'), // 循环颜色弹幕
     danmakuFont: $('danmakuFont').value,                           // 弹幕字体
-  }}));
+  }});
 }
 function applyCfg(cfg) {
   $('readDanmaku').checked = cfg.readDanmaku !== false;
@@ -724,6 +1266,8 @@ function applyCfg(cfg) {
   renderBlockWords();
   // 防刷屏输入框不回写（避免服务端 cfg 回显覆盖用户正在编辑的值——删到空时会被回显成 60）
   $('engine').value = cfg.engine || 'edge';
+  if ($('azureRegion')) $('azureRegion').value = cfg.azureRegion || 'eastasia';
+  // Azure Key 不从服务端回写（服务端压根不存它），统一以本机 localStorage 为准，见 loadSettings()
   $('voice').value = cfg.voice || VOICES[0];
   // 分事件音色回写（老 config.json 无这些键 → 空值"跟随默认"）
   ['voiceDanmaku','voiceEnter','voiceGift','voiceSC','voiceGuard'].forEach(id => { $(id).value = (typeof cfg[id] === 'string') ? cfg[id] : ''; });
@@ -735,9 +1279,41 @@ function applyCfg(cfg) {
   // 过滤规则开关回显（服务端 cfg 权威；undefined 时保持当前 UI 状态）
   if (typeof cfg.filterEmptyDanmaku === 'boolean') $('swFilterEmpty').classList.toggle('on', cfg.filterEmptyDanmaku);
   if (typeof cfg.filterEmojiDanmaku === 'boolean') $('swFilterEmoji').classList.toggle('on', cfg.filterEmojiDanmaku);
+  // ---- 点歌机 ----
+  // 注意：这些输入框只在"值确实不同"时回写，否则用户正在编辑时会被服务端回显打断
+  if (typeof cfg.musicEnabled === 'boolean') $('swMusic').classList.toggle('on', cfg.musicEnabled);
+  const setIfDiff = (id, val) => {
+    const el = $(id);
+    if (el && document.activeElement !== el && String(el.value) !== String(val)) el.value = val;
+  };
+  if (cfg.musicVolume != null) setIfDiff('musicVolume', cfg.musicVolume);
+  if (cfg.musicUserCooldown != null) setIfDiff('musicUserCooldown', cfg.musicUserCooldown);
+  if (cfg.musicUserMax != null) setIfDiff('musicUserMax', cfg.musicUserMax);
+  if (cfg.musicQueueMax != null) setIfDiff('musicQueueMax', cfg.musicQueueMax);
+  if (typeof cfg.musicTtsOk === 'boolean') $('musicTtsOk').checked = cfg.musicTtsOk;
+  if (typeof cfg.musicTtsFail === 'boolean') $('musicTtsFail').checked = cfg.musicTtsFail;
+  if (typeof cfg.musicAllowSameSong === 'boolean') $('musicAllowSameSong').checked = cfg.musicAllowSameSong;
+  // 点歌来源：本地歌库开关（v5.3），服务端默认开，只认明确 false
+  if ($('swLocal')) $('swLocal').classList.toggle('on', cfg.musicLocalEnabled !== false);
+  // 在线点歌开关（v5.2）
+  if (typeof cfg.musicOnlineEnabled === 'boolean') $('swMusicOnline').classList.toggle('on', cfg.musicOnlineEnabled);
+  // 观众点歌回落：服务端默认开，只认明确 false
+  if ($('swDmFallback')) $('swDmFallback').classList.toggle('on', cfg.musicDmOnlineFallback !== false);
+  // 优先 UP 主（v5.4.x）
+  if (cfg.musicPreferUps != null) setIfDiff('musicPreferUps', cfg.musicPreferUps);
+  // 权限矩阵回显（口令不回显：输入框是唯一来源，存在浏览器本地，避免被别的标签页覆盖）
+  ['Add', 'Skip', 'Pause', 'Clear', 'Volume'].forEach(k => {
+    const p = cfg['musicPerm' + k];
+    if (!p || typeof p !== 'object') return;
+    ['admin', 'fan', 'guest'].forEach(f => {
+      const el = $('musicPerm' + k + f.charAt(0).toUpperCase() + f.slice(1));
+      if (el && typeof p[f] === 'boolean') el.checked = p[f];
+    });
+  });
   if (typeof cfg.readFollowOnly === 'boolean') $('swReadFollowOnly').classList.toggle('on', cfg.readFollowOnly);
   if (typeof cfg.readFollowing === 'boolean') $('swReadFollowing').classList.toggle('on', cfg.readFollowing);
   if (typeof cfg.priorityGift === 'boolean') $('swPriorityGift').classList.toggle('on', cfg.priorityGift);
+  if (typeof cfg.azureHighValueOnly === 'boolean') $('swAzureHighValue').classList.toggle('on', cfg.azureHighValueOnly);
   if (typeof cfg.danmakuFontSize === 'number') $('danmakuFontSize').value = cfg.danmakuFontSize;
   if (typeof cfg.danmakuColor === 'string') $('danmakuColor').value = cfg.danmakuColor;
   if (typeof cfg.danmakuFont === 'string') $('danmakuFont').value = cfg.danmakuFont;
@@ -777,14 +1353,18 @@ function addLog(kind, data) {
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
-// 渲染房间统计行（在线/看过/赞），缓存合并显示
+// 渲染房间统计行（在线/人气/看过/赞/关注），缓存合并显示
+// ★v4.0 语义纠正★ 「在线」= ws 的 ONLINE_RANK_COUNT（真实时人数）；「人气」= get_info 的 data.online（加权热度）
+// 两者差一个数量级是正常的（实测 152 vs 6）。不要把人气当在线看，否则会误判"这么多人在看怎么没弹幕"。
 function renderRoomStats() {
   const s = window._roomStatsCache || {};
   const fmt = (v) => v == null ? '--' : (typeof v === 'number' && v >= 10000 ? (v / 10000).toFixed(1) + '万' : v.toLocaleString());
   const el = $('roomStats');
   el.style.display = 'block';
   el.innerHTML =
-    `<span style="color:#e05a5a;font-weight:600">在线 ${fmt(s.online)}</span>` +
+    `<span style="color:#e05a5a;font-weight:600" title="实时在线人数 —— B站 ws 推送 ONLINE_RANK_COUNT。主播视角的真实在线，房间冷清时这个数会很小">在线 ${fmt(s.online)}</span>` +
+    ` <span style="color:#9aa0a6;margin:0 6px">|</span> ` +
+    `<span style="color:#c98a4b" title="人气值 —— B站按观看时长/互动加权的累计热度，远大于真实在线人数。别拿它判断有没有人说话">人气 ${fmt(s.popularity)}</span>` +
     ` <span style="color:#9aa0a6;margin:0 6px">|</span> ` +
     `<span style="color:#9aa0a6">看过 ${fmt(s.view)}</span>` +
     ` <span style="color:#9aa0a6;margin:0 6px">|</span> ` +
@@ -796,10 +1376,14 @@ function renderRoomStats() {
 // ---- 初始化 ----
 (function init() {
   rebuildVoiceOptions(); // 先用内嵌兜底表填充，保证立即可用
-  // 再从服务端拉权威音色表（voices.json），不一致则重建下拉（保留已选值）；失败静默用兜底表
-  fetch('/api/voices').then(r => r.ok ? r.json() : null).then(list => {
-    if (!Array.isArray(list) || !list.length || list.join('|') === VOICES.join('|')) return;
+  // 再从服务端拉权威音色表，按上次使用的引擎拉对应那张（edge 14 个 / azure 48 个）；失败静默用兜底表
+  const initEngine = localStorage.getItem('dmj_engine') === 'azure' ? 'azure' : 'edge';
+  fetch('/api/voices?engine=' + initEngine).then(r => r.ok ? r.json() : null).then(list => {
+    if (!Array.isArray(list) || !list.length) return;
+    // 若期间用户已切引擎（loadVoiceTable 抢先），不要用旧引擎的表覆盖
+    if (voiceTableEngine !== 'edge' && voiceTableEngine !== initEngine) return;
     VOICES = list;
+    voiceTableEngine = initEngine;
     rebuildVoiceOptions();
   }).catch(() => {});
 
@@ -1049,10 +1633,23 @@ function renderRoomStats() {
         if (j.code === 0 && j.cookie) {
           $('cookie').value = j.cookie;
           localStorage.setItem('dmj_cookie', j.cookie);
-          $('qrStatus').textContent = '✅ 登录成功！Cookie 已填入';
-          addLog('info', '✅ B站扫码登录成功，Cookie 已保存');
           qrKey = null;
-          setTimeout(() => { $('scanOverlay').style.display = 'none'; }, 1500);
+          // 扫码成功后自动重连：原来只把 Cookie 填进输入框、不触发连接，
+          // 用户还得手动点"连接"；而 Cookie 失效时旧连接已死，不主动重连就一直收不到弹幕。
+          // （服务端 connectRoom 会自行判断旧连接死活：活着复用、死了自动关掉重建）
+          const rid = ($('roomId').value || '').trim();
+          if (rid) {
+            $('qrStatus').textContent = '✅ 登录成功！正在重连...';
+            addLog('info', '✅ B站扫码登录成功，Cookie 已保存，正在重连');
+            setTimeout(() => {
+              try { ws.send(JSON.stringify({ type: 'connect', roomId: rid, cookie: j.cookie })); } catch (e) { /* 忽略 */ }
+              setTimeout(() => { $('scanOverlay').style.display = 'none'; }, 800);
+            }, 500);
+          } else {
+            $('qrStatus').textContent = '✅ 登录成功！Cookie 已填入（请填房间号后点连接）';
+            addLog('info', '✅ B站扫码登录成功，Cookie 已保存');
+            setTimeout(() => { $('scanOverlay').style.display = 'none'; }, 1500);
+          }
         } else if (j.code === 0) {
           // 登录成功但没提取到 Cookie（B站跨域跳转）
           $('qrStatus').textContent = '✅ 登录成功！但Cookie提取失败，请手动复制填入输入框';
@@ -1091,6 +1688,12 @@ function renderRoomStats() {
   ['readDanmaku','readEnter','readUsername','onlyGuardEnter','readGift','readSC','readGuard','giftThreshold','scThreshold','voice','engine','voiceDanmaku','voiceEnter','voiceGift','voiceSC','voiceGuard'].forEach(id => {
     $(id).addEventListener('change', () => { syncEngineUI(); sendConfig(); saveSettings(); });
   });
+  // Azure 区域/密钥：用 change（失焦/回车才触发），避免每敲一个字符就下发一次配置
+  ['azureRegion','azureKey'].forEach(id => {
+    const el = $(id);
+    // 填了 Key 立刻收掉「没填 Key」的提醒，不用等下一次切引擎
+    if (el) el.addEventListener('change', () => { sendConfig(); saveSettings(); updateVoiceHint(); });
+  });
   // 弹幕小窗显示模式：保存到 localStorage + 通过 config 广播同步给透明窗/OBS
   $('danmakuMode').addEventListener('change', () => { sendConfig(); saveSettings(); });
   // 弹幕小窗外观：字号/颜色/字体 + 循环颜色开关（按固定顺序循环取色）
@@ -1099,8 +1702,194 @@ function renderRoomStats() {
   $('danmakuFont').addEventListener('change', () => { sendConfig(); saveSettings(); });
   $('swDanmakuRandom').addEventListener('click', () => { $('swDanmakuRandom').classList.toggle('on'); sendConfig(); saveSettings(); });
   // 过滤规则开关（sw 点击切换 on/off）
-  ['swFilterEmpty','swFilterEmoji','swReadFollowOnly','swReadFollowing','swPriorityGift'].forEach(id => {
+  ['swFilterEmpty','swFilterEmoji','swReadFollowOnly','swReadFollowing','swPriorityGift','swAzureHighValue'].forEach(id => {
     $(id).addEventListener('click', () => { $(id).classList.toggle('on'); sendConfig(); saveSettings(); });
+  });
+
+  // ---- 点歌机 ----
+  $('swMusic').addEventListener('click', () => {
+    $('swMusic').classList.toggle('on');
+    const on = $('swMusic').classList.contains('on');
+    sendConfig();
+    addLog('info', on ? '🎵 点歌功能已开启' : '🎵 点歌功能已关闭');
+  });
+  // 数字输入框：只放行数字（纯文本不圆整，BACKSPACE 可自由删到空）
+  const MQ_LIMITS = {
+    musicVolume: [0, 100, 80],
+    musicUserCooldown: [0, 3600, 120],
+    musicUserMax: [1, 10, 1],       // 每人上限：1-10 首（含正在播的那首）
+    musicQueueMax: [1, 20, 20],     // 总池子上限：最多 20 首
+  };
+  Object.keys(MQ_LIMITS).forEach(id => {
+    $(id).addEventListener('input', () => {
+      $(id).value = $(id).value.replace(/[^\d]/g, '').slice(0, 4);
+    });
+    $(id).addEventListener('change', () => {
+      const [lo, hi, def] = MQ_LIMITS[id];
+      const v = parseInt($(id).value, 10);
+      if (isNaN(v)) $(id).value = def;
+      else if (v < lo) $(id).value = lo;
+      else if (v > hi) $(id).value = hi;
+      sendConfig();
+    });
+  });
+  // 提示音两个开关（v5.0）：成功类 / 失败类分开控制，关了不念但队列照常变、日志照记
+  $('musicTtsOk').addEventListener('change', sendConfig);
+  $('musicTtsFail').addEventListener('change', sendConfig);
+  $('musicAllowSameSong').addEventListener('change', sendConfig);
+  // 优先 UP 主：改完立即生效（服务端每次点歌实时读，不用重启）
+  if ($('musicPreferUps')) {
+    $('musicPreferUps').addEventListener('change', () => {
+      sendConfig();
+      addLog('info', '🎧 优先UP主：' + ($('musicPreferUps').value.trim() || '已关闭'));
+    });
+  }
+  // ★v5.1：歌库目录已锁定在「程序目录/music」★
+  // 输入框降级为只读展示（绝对路径由服务端通过 musicStatus.dir 下发，前端自己推不出来）。
+  // 不再从 localStorage 读旧路径；老的 dmj_music_dir 键顺手删掉，
+  // 免得以后排查时看到这个残留键，误以为填路径还有用。
+  localStorage.removeItem('dmj_music_dir');
+  $('btnMusicImport').addEventListener('click', () => {
+    addLog('info', '📂 正在重新扫描歌库目录…');
+    mqSend({ type: 'musicImport' });   // 不再传 dir：服务端只认锁定的 music 目录
+  });
+  const mqDoSearch = () => {
+    const kw = $('musicSearch').value.trim();
+    if (!kw) return;
+    mqSend({ type: 'musicSearch', kw, limit: 30 });
+  };
+  $('btnMusicSearch').addEventListener('click', mqDoSearch);
+  $('musicSearch').addEventListener('keydown', e => { if (e.key === 'Enter') mqDoSearch(); });
+  // 搜索结果点 ＋ → 点歌（v5.1：排到队尾，连点多首按点击顺序播；服务端同时豁免观众级队列规则）
+  $('musicResults').addEventListener('click', e => {
+    const el = e.target.closest('[data-add]');
+    if (!el) return;
+    mqSend({ type: 'musicEnqueue', id: el.dataset.add, uname: '面板点歌' });
+  });
+  // 队列点 ✕ → 移出
+  $('musicQueue').addEventListener('click', e => {
+    const el = e.target.closest('[data-del]');
+    if (!el) return;
+    mqSend({ type: 'musicRemove', pos: parseInt(el.dataset.del, 10) });
+  });
+  $('btnMusicSkip').addEventListener('click', () => mqSend({ type: 'musicSkip' }));
+  $('btnMusicPause').addEventListener('click', () => {
+    // 按当前状态决定是"暂停"还是"继续"（按钮文案就是状态指示）
+    const paused = !!(musicLastStatus && musicLastStatus.paused);
+    mqSend({ type: paused ? 'musicResume' : 'musicPause' });
+  });
+  // 权限矩阵：任一勾选变化立刻同步给服务端
+  [ 'musicPermAddAdmin', 'musicPermAddFan', 'musicPermAddGuest',
+    'musicPermSkipAdmin', 'musicPermSkipFan', 'musicPermSkipGuest',
+    'musicPermPauseAdmin', 'musicPermPauseFan', 'musicPermPauseGuest',
+    'musicPermClearAdmin', 'musicPermClearFan', 'musicPermClearGuest',
+    'musicPermVolumeAdmin', 'musicPermVolumeFan', 'musicPermVolumeGuest',
+  ].forEach(id => $(id).addEventListener('change', sendConfig));
+  // 面板口令：存浏览器本地，下次自动回填（服务端不落盘，重启后靠面板重新下发）
+  $('musicOpPassword').value = localStorage.getItem('dmj_music_pwd') || '';
+  $('musicOpPassword').addEventListener('change', () => {
+    localStorage.setItem('dmj_music_pwd', $('musicOpPassword').value.trim());
+    sendConfig();
+  });
+  $('btnMusicClearQueue').addEventListener('click', () => {
+    if (!confirm('清空等待队列？正在播放的那首不受影响。')) return;
+    mqSend({ type: 'musicClearQueue' });
+  });
+  $('btnMusicClearLib').addEventListener('click', () => {
+    if (!confirm('清空歌库索引？\n硬盘上的音乐文件不会被删除，只是移出歌库。')) return;
+    mqSend({ type: 'musicClearLibrary' });
+  });
+
+  // ---------------- 点歌来源：本地歌库（v5.3，少爷要求本地/在线分开）----------------
+  // ★不用重启★ 指令层每次点歌都实时读 cfg（isLocalEnabled），跟「观众点歌搜B站」同理。
+  // 关掉后要提醒一句：本地是唯一不依赖网络的来源，本地和在线都关 = 观众点不出歌。
+  if ($('swLocal')) {
+    $('swLocal').addEventListener('click', () => {
+      const el = $('swLocal');
+      el.classList.toggle('on');
+      const on = el.classList.contains('on');
+      sendConfig();
+      saveSettings();
+      const onlineOn = $('swMusicOnline').classList.contains('on');
+      const fbOn = $('swDmFallback') ? $('swDmFallback').classList.contains('on') : true;
+      if (on) {
+        addLog('info', '🎵 弹幕点歌：先搜本地歌库，没命中再去 B 站搜');
+      } else {
+        const why = !onlineOn ? '「在线点歌」总开关没开'
+          : (!fbOn ? '「观众点歌搜B站」没开' : '');
+        addLog('info', '🎵 弹幕点歌：跳过本地，直接走在线'
+          + (why ? '（⚠️ ' + why + '，观众会点不出歌，只会听到「点歌暂时用不了」）' : ''));
+      }
+    });
+  }
+
+  // ---------------- 在线点歌（v5.2）----------------
+  // ★开关改完要重启服务★：音源脚本子进程是在服务启动时拉起的，
+  // 不重启的话只改了配置文件，界面上勾了却还是"没开"（容易当成 bug）。
+  $('swMusicOnline').addEventListener('click', () => {
+    const el = $('swMusicOnline');
+    el.classList.toggle('on');
+    const on = el.classList.contains('on');
+    sendConfig();
+    saveSettings();
+    addLog('info', on
+      ? '🌐 在线点歌已设为开启，★重启服务后生效★'
+      : '🌐 在线点歌已设为关闭，★重启服务后生效★');
+    renderOnlineStatus({ enabled: false });   // 当前进程里的实际状态还没变，先如实显示"未开启"
+    $('musicOnlineInfo').textContent = on ? '待重启' : '未开启';
+  });
+
+  // 观众点歌回落（v5.2+）：★不用重启★ 指令层每次实时读 cfg 判断（canOnlineFallback）
+  if ($('swDmFallback')) {
+    $('swDmFallback').addEventListener('click', () => {
+      const el = $('swDmFallback');
+      el.classList.toggle('on');
+      const on = el.classList.contains('on');
+      sendConfig();
+      saveSettings();
+      const onlineOn = $('swMusicOnline').classList.contains('on');
+      addLog('info', on
+        ? ('🌐 观众点歌：本地没有就搜 B 站' + (onlineOn ? '' : '（⚠️「B站点歌」总开关没开，实际不生效）'))
+        : '🌐 观众点歌：只找本地歌库');
+    });
+  }
+
+  const doOnlineSearch = () => {
+    const kw = ($('onlineSearch').value || '').trim();
+    if (!kw) return;
+    addLog('info', '🌐 在线搜索：' + kw);
+    mqSend({ type: 'musicOnlineSearch', kw, limit: 15 });
+  };
+  $('btnOnlineSearch').addEventListener('click', doOnlineSearch);
+  $('onlineSearch').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); doOnlineSearch(); }
+  });
+  $('onlineResults').addEventListener('click', e => {
+    const el = e.target.closest('[data-online]');
+    if (!el) return;
+    const idx = parseInt(el.dataset.online, 10);
+    const pick = onlineCache[idx];
+    if (!pick) return;
+    addLog('info', `🌐 正在下载并点歌：${pick.name} / ${pick.singer}`);
+    // 回传用户选中的那条，服务端不再重搜（保证点的就是看到的）
+    mqSend({
+      type: 'musicOnlineEnqueue',
+      uname: '面板点歌',
+      result: {
+        source: pick.source, songmid: pick.songmid, hash: pick.hash,
+        bvid: pick.bvid,   // B 站源靠这个定位视频
+        name: pick.name, singer: pick.singer, album: pick.album,
+        duration: pick.duration, qualities: pick.qualities,
+      },
+    });
+  });
+  $('btnOnlineReload').addEventListener('click', () => {
+    addLog('info', '🔄 正在重扫音源脚本…');
+    mqSend({ type: 'musicOnlineReload' });
+  });
+  $('btnOnlineClean').addEventListener('click', () => {
+    if (!confirm('清理过期的在线歌曲缓存？\n（默认保留 7 天内、总量 2GB 以内）')) return;
+    mqSend({ type: 'musicOnlineCleanCache' });
   });
   // 防刷屏文本框：只允许数字（纯文本无 step 圆整，BACKSPACE 可自由删到 0）
   $('dedupWindow').addEventListener('input', () => {
@@ -1184,7 +1973,29 @@ function renderRoomStats() {
   $('rate').addEventListener('input', () => { $('rateVal').textContent = $('rate').value + '%'; sendConfig(); saveSettings(); });
   $('pitch').addEventListener('input', () => { $('pitchVal').textContent = $('pitch').value + 'Hz'; sendConfig(); saveSettings(); });
   // 音量 = 播报音量：服务端系统直出时也生效（PCM 缩放），必须实时同步服务端
-  $('volume').addEventListener('input', () => { $('volumeVal').textContent = $('volume').value + '%'; sendConfig(); saveSettings(); });
+  // 滑块 ↔ 数字框双向同步（v4.4 加的精确输入：拖动够快但不精确，要准确值得能打字）
+  $('volume').addEventListener('input', () => {
+    $('volumeNum').value = $('volume').value;
+    sendConfig();
+    saveSettings();
+  });
+  // 只放行数字（纯文本，BACKSPACE 可自由删到空；不圆整，光标不乱跳）
+  $('volumeNum').addEventListener('input', () => {
+    $('volumeNum').value = $('volumeNum').value.replace(/[^\d]/g, '').slice(0, 3);
+  });
+  const commitVolumeNum = () => {
+    let v = parseInt($('volumeNum').value, 10);
+    if (isNaN(v)) v = parseInt($('volume').value, 10) || 50;   // 空/非法 → 回退到滑块当前值
+    v = Math.max(0, Math.min(100, v));
+    $('volumeNum').value = v;
+    $('volume').value = v;
+    sendConfig();
+    saveSettings();
+  };
+  $('volumeNum').addEventListener('change', commitVolumeNum);
+  $('volumeNum').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { commitVolumeNum(); $('volumeNum').blur(); }
+  });
   $('roomId').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnConnect').click(); });
 
   // 首次启动自动体检：config.firstRunDone 未置位时，页面首次打开自动弹一次自检（朋友第一次打开就知道环境是否就绪）
