@@ -68,6 +68,19 @@ q.enqueue(T[2], { uid: 3, uname: 'c' });
 const b1 = q.enqueue(T[3], { uid: 4, uname: 'd' });
 check(!b1.ok && /满了/.test(b1.reason), 'B1 队列满拒绝', b1.reason);
 
+// ★口径断言（P1-1）★ musicQueueMax 的语义是「等待队列最多排几首」，正在播的那首**不占容量**。
+// 这条专门防"顺手统一口径"：`_userBlock()` 的每人上限是必须数 current 的，有人看到两处口径不同
+// 就会顺手把 current 也加进 _capacityBlock —— 那 max=2 时"1 首在播 + 1 首在排队"就会被判满，
+// 可观众明明只排了 1 首。改错的话 B5 立刻变红（items 停在 1 而不是 2）。
+reset({ musicQueueMax: 2, musicUserCooldown: 0, musicUserMax: 99 });
+q.enqueue(T[0], { uid: 1, uname: 'a' });
+q.next();                                                 // T[0] 提成「正在播」，items 清空
+q.enqueue(T[1], { uid: 2, uname: 'b' });                  // items=1（另有 1 首在播）
+q.enqueue(T[2], { uid: 3, uname: 'c' });                  // items=2（另有 1 首在播）
+check(q.items.length === 2, 'B5 正在播的那首不占容量（max=2 能排满 2 首）', 'items=' + q.items.length);
+const b5 = q.enqueue(T[3], { uid: 4, uname: 'd' });
+check(!b5.ok && /满了/.test(b5.reason), 'B6 排满 musicQueueMax 后才拒第 3 首', b5.reason);
+
 reset({ musicUserMax: 2, musicUserCooldown: 0 });
 q.enqueue(T[0], { uid: 9, uname: '甲' });
 q.enqueue(T[1], { uid: 9, uname: '甲' });
@@ -344,6 +357,56 @@ reset({ musicBlockTitles: [T[1].title], musicUserCooldown: 0, musicUserMax: 9 })
 check(q.precheck(6010, '庚').ok, 'N8a 预检对黑名单歌曲也放行（它无从判断）');
 const pc8 = q.checkRules(T[1], 6010, '庚');
 check(!pc8.ok && /拉黑/.test(pc8.reason), 'N8b 下载后 checkRules 仍拦下黑名单', pc8.reason);
+
+// ============ P 冷却记录表的上限与 LRU（P1-2）============
+// 长期不重启的直播里 lastByUser/lastPlay 只增不减 → 内存缓增。加 5000 上限。
+// ★这里最容易写出假绿★ 光验"超了就裁到 5000"是不够的：
+//   朴素写法 `map.set()` 后再删 `keys().next()` 删的是**首次插入**最久的那个，
+//   而那个人可能刚刚才点过歌 —— 时间戳一丢冷却就废了。必须是 LRU（先 delete 再 set）。
+console.log('\n[P] 冷却记录表的容量上限 + LRU（P1-2）');
+const LREC = 5000;
+const qi = new MusicQueue(() => Object.assign({}, DEFAULT_CFG));
+
+// P1 灌满：直接写 map，不经过业务路径（这一组只验裁剪算法本身）
+for (let i = 0; i < LREC; i++) qi.lastByUser.set('u:' + i, Date.now());
+check(qi.lastByUser.size === LREC, 'P1 灌满 5000 条', 'size=' + qi.lastByUser.size);
+
+// P2 让「最早插入」的那条重新活跃 —— 这是 LRU 与 FIFO 的分水岭
+qi._remember(qi.lastByUser, 'u:0', Date.now());
+qi._remember(qi.lastByUser, 'u:NEW', Date.now());
+check(qi.lastByUser.size === LREC, 'P2 超上限后仍保持 5000 条（不多不少）', 'size=' + qi.lastByUser.size);
+// ★核心判别断言★ 朴素 FIFO 写法会把 u:0 删掉（它是首次插入最早的）→ 这条变红
+check(qi.lastByUser.has('u:0'), 'P3 刚活跃过的 key 没被误删（LRU 生效，不是 FIFO）');
+check(!qi.lastByUser.has('u:1'), 'P4 被淘汰的是最久没活动的那个（u:1）',
+  'u:1 还在=' + qi.lastByUser.has('u:1'));
+check(qi.lastByUser.has('u:NEW'), 'P5 新写入的 key 保留');
+
+// P6 lastPlay 走的是同一套裁剪实现
+for (let i = 0; i < LREC + 200; i++) qi._remember(qi.lastPlay, 't:' + i, Date.now());
+check(qi.lastPlay.size === LREC, 'P6 lastPlay 同样被裁到 5000 条', 'size=' + qi.lastPlay.size);
+
+// ★接线断言★ 上面测的都是 _remember 这个函数本身；万一 enqueue/next 里
+// 还留着旧的直接 `map.set()`，函数测得再绿也白搭。用「顺序位置」验真接线：
+// _remember 会把 key 挪到队尾，朴素 set（同 key 重复）不会移动位置。
+const qw = new MusicQueue(() => Object.assign({}, DEFAULT_CFG, {
+  musicUserCooldown: 0, musicUserMax: 9, musicQueueMax: 20,
+}));
+qw.lastByUser.set('u:500', 1);
+qw.lastByUser.set('u:600', 1);
+qw.lastByUser.set('u:500', 1);
+check(qw.lastByUser.keys().next().value === 'u:500', 'P7 （对照）朴素 set 不改变 Map 顺序');
+qw.enqueue(T[0], { uid: 500, uname: '接线甲' });
+check(qw.lastByUser.keys().next().value === 'u:600',
+  'P8 enqueue 真的走 _remember（活跃 key 挪到队尾，不是残留 set）',
+  '队首=' + qw.lastByUser.keys().next().value);
+
+qw.lastPlay.set(T[0].id, 1);
+qw.lastPlay.set('zzz-其他曲', 1);
+qw.lastPlay.set(T[0].id, 1);
+qw.next();   // 真实路径：把 T[0] 提成正在播，并记录单曲冷却
+check(qw.lastPlay.keys().next().value === 'zzz-其他曲',
+  'P9 next 真的走 _remember（单曲冷却表也换成 LRU）',
+  '队首=' + qw.lastPlay.keys().next().value);
 
 // ============ 汇总 ============
 console.log('\n' + '='.repeat(80));

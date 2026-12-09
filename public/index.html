@@ -35,6 +35,18 @@
     letter-spacing: .3px; cursor: default;
   }
   h2 { font-size: 14px; color: var(--accent); margin-bottom: 12px; font-weight: 600; }
+  /* ★作者署名（2026-12-09）★ 跟在版本徽标后面 —— 署名和版号同属「元信息」，
+     成组出现最自然（形如「B站语音弹幕姬 v6.1 · by 花吹_花落」），也符合软件署名惯例。
+     ★必须降级处理★ h1 是 20px/600，作者名若用同尺寸会抢标题焦点，所以 13px / 400 / var(--dim)。
+     ★rel="noopener" 不是装饰★ 点开外链时新页面拿不到 window.opener，
+     否则外站 JS 可反向操控本地面板（本地服务默认本机回环放行，被倒链就危险了）。 */
+  .author {
+    display: inline-block; margin-left: 10px; vertical-align: middle;
+    font-size: 13px; font-weight: 400; color: var(--dim);
+    text-decoration: none; letter-spacing: 0; cursor: pointer;
+  }
+  .author:hover { color: var(--accent); text-decoration: underline; }
+
   .status { padding: 4px 12px; border-radius: 12px; font-size: 13px; background: var(--card); border: 1px solid var(--border); color: var(--dim); }
   .status.on { color: var(--green); border-color: var(--green); }
   .status.off { color: var(--red); border-color: var(--red); }
@@ -45,6 +57,32 @@
   @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
 
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  /* ★右栏折叠分组（2026-12-09）★
+     右栏三块（屏蔽设置 / 弹幕小窗 / 点歌机）叠起来很长，直播时想瞄一眼点歌队列就得滚半天。
+     现在每块标题可点击折叠，折叠态存 localStorage（key 前缀沿用 dmj_），下次打开保持。
+     ★为什么用 `.card.folded > *:not(h2)` 而不是给内容包一层 div★
+     每块的内容是一串并列的 .row，没有统一包裹层；要包一层就得改几十行 HTML，
+     而折叠这件事本质只是"把标题之外的东西藏起来"——一条 CSS 就够，且完全不动现有结构，
+     回归风险最小（右栏 5 个开关 + 小窗 5 组 + 点歌机全部保持原样）。
+     ★只作用于 .col-right★ 左栏（连接/播报/日志）和中栏（朗读设置）一律不动 ——
+     少爷明确只要右栏，别顺手把核心设置也收进去。 */
+  .col-right .card > h2 { cursor: pointer; user-select: none; }
+  .col-right .card > h2::before {
+    content: '▾';
+    display: inline-block; margin-right: 6px;
+    color: var(--dim); font-size: 11px;
+    transition: transform .15s ease;
+  }
+  .col-right .card.folded > h2::before { transform: rotate(-90deg); }
+  /* ★这个 !important 不是保险，是必需的★（2026-12-09 真实浏览器实测抓到的漏网）
+     右栏里有些 .row 自带内联样式，比如点歌机的「成功提示音 / 失败提示音」那行：
+         <div class="row" style="margin-top:8px;display:flex;gap:18px;flex-wrap:wrap">
+     内联 style 的优先级高于任何类选择器 —— 不带 !important 时，折叠后这些行
+     **照样留在卡片里**（假 DOM 单测完全测不出，只有真机点一下才看得见）。
+     !important 是 CSS 里唯一能压过内联样式的办法；且只作用于 .folded 状态，展开时分毫不动。 */
+  .col-right .card.folded > *:not(h2) { display: none !important; }
+  /* 标题里的 ? 提示图标给个 help 光标，别让它看起来像折叠开关（点击也不折叠，见 JS） */
+  .col-right .card > h2 .info { cursor: help; }
   .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
   .row:last-child { margin-bottom: 0; }
   .lbl { flex: 0 0 auto; color: var(--dim); width: 48px; }
@@ -74,8 +112,32 @@
   button.ghost { background: var(--bg); border: 1px solid var(--border); color: var(--text); }
   .spin-btn { padding: 7px 10px; font-size: 13px; line-height: 1; }
   input[type="range"] { flex: 1; accent-color: var(--accent); }
-  #nowPlaying { padding: 10px 12px; background: var(--bg); border-radius: 6px; font-size: 14px; min-height: 40px; color: var(--dim); }
-  #nowPlaying.active { color: var(--text); }
+  /* ★播放状态条（双段：朗读 | 音乐）★
+     原来朗读状态是单独一个 #nowPlaying，音乐状态在中间栏 #musicNow —— 而 #musicNow
+     没放歌时是 display:none 整块消失，主播得两头看，还看不出"为什么没歌"（其实可能是
+     队列空、也可能是功能关了）。现在并成一条**常驻**横条：左段永远有字（空闲也明说
+     "空闲"），右段没歌时告诉你"队列 N 首"或"未放歌"。状态从"有时消失"变成"一直在"。
+     中栏 #musicNow 保留不动 —— 它带暂停/切歌按钮，是**操作区**；这条只是只读总览。 */
+  #npBar { display: flex; gap: 6px; }
+  .np-seg {
+    /* ★min-width:0 是跑马灯能生效的关键★ flex 子项默认 min-width:auto，
+       内容超宽时会撑破容器而不是收缩，导致文字直接被裁掉、永远滚不起来。 */
+    flex: 1 1 0; min-width: 0;
+    display: flex; align-items: center; gap: 6px;
+    padding: 9px 10px; background: var(--bg); border-radius: 6px;
+    font-size: 13px; color: var(--dim);
+    border-left: 3px solid transparent;
+  }
+  .np-seg.on { color: var(--text); }
+  .np-seg.on.np-sp { border-left-color: var(--accent); }
+  .np-seg.on.np-mu { border-left-color: var(--green); }
+  .np-ic { flex: 0 0 auto; }
+  .np-tx { flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; }
+  .np-tx > span { display: inline-block; }
+  /* 只有真超宽才滚（JS 加 .roll）。来回振荡而不是单向循环 —— 单向跑完会瞬跳回起点，
+     视觉上就是"闪一下"，来回走没有这个突变。 */
+  .np-tx.roll > span { animation: npRoll linear infinite alternate; }
+  @keyframes npRoll { from { transform: translateX(0); } to { transform: translateX(var(--np-dist, 0px)); } }
   /* 事件日志：两段式 flex 布局——时间戳固定列 + 内容自适应，窄栏折行续行也对齐 */
   #log { max-height: 180px; overflow-y: auto; font-size: 12px; line-height: 1.8; color: var(--dim); }
   #log .ev-line { display: flex; align-items: baseline; gap: 6px; line-height: 1.8; }
@@ -162,11 +224,43 @@
   /* 权限矩阵里的勾选项：一行三个紧凑排开 */
   .mp { display: inline-flex; align-items: center; gap: 3px; margin-right: 10px; white-space: nowrap; cursor: pointer; color: var(--dim); }
   .mp input { width: auto !important; margin: 0; }
+  /* ★失败提示 toast（2026-12-09）★
+     为什么要它：原来所有错误都只 addLog('err') 进左下角日志区。主播正在盯直播间画面/游戏时
+     压根不会去翻日志，出现「点了没反应」「点歌没动静」只能靠猜 —— 日志里早就写着原因。
+     toast 把**需要你立刻知道**的失败直接怼到眼前。
+     ★刻意不把每条 err 都搬过来★ 密集断线重连时逐条弹会刷屏，反而淹没真正重要的那条。
+     所以：只接关键失败 + 同一标题 THROTTLE_MS 内只弹一次 + 最多同时 3 条。 */
+  #toastWrap {
+    position: fixed; top: 16px; right: 16px; z-index: 9999;
+    display: flex; flex-direction: column; gap: 8px;
+    max-width: 340px;
+    pointer-events: none;            /* 容器不吃点击，避免挡住下面的面板控件；只有卡片本身可点 */
+  }
+  .toast {
+    pointer-events: auto;
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 10px 12px;
+    background: #2a1e1e; border: 1px solid var(--red); border-left: 3px solid var(--red);
+    border-radius: 6px; box-shadow: 0 6px 18px rgba(0,0,0,.45);
+    animation: toastIn .18s ease;
+  }
+  @keyframes toastIn { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+  /* 退场用 forwards 停在透明态，动画结束由 JS 移除节点 */
+  .toast.out { animation: toastOut .18s ease forwards; }
+  @keyframes toastOut { to { opacity: 0; transform: translateX(14px); } }
+  .toast .ti { flex: 0 0 auto; font-size: 14px; line-height: 1.2; }
+  .toast .tb { flex: 1; min-width: 0; }
+  .toast .tt { display: block; font-size: 13px; color: #ffb3b3; margin-bottom: 2px; }
+  .toast .td { font-size: 12px; color: var(--dim); line-height: 1.5; word-break: break-all; }
+  .toast .tc { flex: 0 0 auto; color: var(--dim); cursor: pointer; font-size: 13px; padding: 0 2px; }
+  .toast .tc:hover { color: var(--text); }
 </style>
 </head>
 <body>
+<!-- ★失败提示容器★ 内容由 toast() 动态塞入，静态页面里保持空 -->
+<div id="toastWrap"></div>
 <header>
-  <h1>🗣️ B站语音弹幕姬<span class="ver" title="v5.5 · 2026-11-30 · 点歌机收口，并把 v5.1~v5.4.x 一次性发版：①缓存键加入源内唯一 ID（bvid/songmid/hash）→ 换了版本不再被旧缓存挡住，优先 UP 主才真生效；②慢 CDN 节点低速切换（开头 2 秒收不到 2MB 就换备用节点）→ 实测慢节点 14939ms 降到 1300ms；③新增点歌索引（关键词 → 上次选中的曲目）→ 同一首歌第二次点 1053ms 变 0ms；④缓存定时清理（6 小时一次，只清 music-cache，不动歌库）；⑤死代码清理 + 播放器启动防重入（原来会把旧播放器变孤儿抢音频设备）；⑥洛雪/酷我/酷狗暂存，点歌只走「本地歌库 + B站」两个源；⑦优先 UP 主名单（支持 JLRS* 星号通配）+ 五层排序（伴奏/翻唱沉底，先看是不是这首歌）；⑧连直播间时把 Cookie 同步给 B 站音源，优先 Hi-Res 无损（游客态最高 192K AAC）">v5.5</span></h1>
+  <h1>🗣️ B站语音弹幕姬<span class="ver" title="v6.1 · 2026-12-09 · 电脑端面板优化 4 项（功能一个没加，改的都是「直播时能不能一眼看到、顺手点到」）：①播放状态条——朗读与音乐原本分在左栏/中栏两处，而且音乐没播放时整块 display:none 消失，看不出「为什么没歌」；现在合并成左栏一条常驻双段横条（🔊朗读 | ♪音乐/队列），内容超长才缓和来回滚。②右栏折叠分组——屏蔽设置/弹幕小窗/点歌机标题可点击折叠，状态记进浏览器，右栏不用再滚半天；折叠规则必须带 !important，否则带内联 display 的行收不干净（真机实测抓到的漏网）。③失败提示 toast——11 个关键失败（口令被拒/点歌失败/未连接/与服务断开/弹幕姬报错/透明窗/扫码/字体上传）从只写日志改为右上角浮动提示，5 秒自动消失、同标题节流防断线刷屏，并把 5 个阻塞式 alert 全替换掉。④测试：折叠 24 项 / toast 21 项 / 面板渲染 49 项全绿。上一版 v6.0 的 17 项安全与播放修复全部保留。">v6.1</span><a class="author" href="https://space.bilibili.com/44780177" target="_blank" rel="noopener" title="作者 B站主页：花吹_花落">by 花吹_花落</a></h1>
   <span id="status" class="status">未连接</span>
 </header>
 
@@ -199,7 +293,18 @@
     <!-- 播报状态 -->
     <div class="card">
       <h2>播报状态 <span class="queue" id="queueCount"></span></h2>
-      <div id="nowPlaying">空闲</div>
+      <!-- ★播放状态条★ 左段=朗读（原 #nowPlaying），右段=音乐/队列。
+           两段都常驻，空闲时不隐藏，只是变灰 —— "看不见"改成"看得见但写着空闲"。 -->
+      <div id="npBar">
+        <div class="np-seg np-sp" id="npSpeech">
+          <span class="np-ic">🔊</span>
+          <span class="np-tx"><span>空闲</span></span>
+        </div>
+        <div class="np-seg np-mu" id="npMusic">
+          <span class="np-ic">♪</span>
+          <span class="np-tx"><span>未放歌</span></span>
+        </div>
+      </div>
       <div id="dmHealth" style="margin-top:8px;font-size:12.5px;line-height:1.65;color:#8b93a7"></div>
     </div>
 
@@ -327,7 +432,7 @@
   </div>
 
   <!-- ============ 右栏：屏蔽设置 ============ -->
-  <div class="col">
+  <div class="col col-right" id="colRight">
     <div class="card">
       <h2>屏蔽设置 <span class="info" data-tip="命中屏蔽词的弹幕不朗读、不进事件日志。点开下拉，Ctrl/Shift + 单击多选词后点“× 删选中”批量删除">?</span></h2>
       <div class="row">
@@ -583,7 +688,7 @@
 <div id="tipbox"></div>
 
 <script>
-if (window.console && console.info) console.info('ui/panel v5.5 · dm-2611-30A');
+if (window.console && console.info) console.info('ui/panel v6.1 · dm-2612-09B');
 // 内嵌兜底音色表：权威数据源是服务端 voices.json（经 /api/voices 下发），此处仅保证接口失败时页面可用
 let VOICES = ['晓晓(女·普通话)', '晓伊(女·活泼)', '云希(男·普通话)', '云健(男·沉稳)', '云扬(男·新闻)'];
 const $ = id => document.getElementById(id);
@@ -607,14 +712,45 @@ function rebuildVoiceOptions() {
 // ---- 播报状态显示 ----
 // 架构：音频由服务端系统直出（Edge TTS 合成 → Python winsound 播放，不经浏览器，不受自动播放策略限制）
 // 前端只负责显示"正在念什么"，不参与音频解码与播放
+
+/**
+ * 状态条单段渲染：文字 + 是否高亮 + 超长才来回滚。
+ * ★为什么"超长才滚"而不是一律滚★ 「空闲」「未放歌」这种三个字也在晃，
+ * 比不滚更干扰；只有真被裁掉的文字（歌名带歌手、弹幕很长）才值得动起来。
+ * ★防御假 DOM★ 测试环境（test-panel-render）里元素只有 id/textContent/style 等最小字段，
+ * 没有 querySelector，style 也没有 setProperty —— 这里每一处都要先判存在再调，
+ * 否则一个 UI 辅助函数会把整套渲染测试拖垮。
+ */
+function npRender(id, text, on) {
+  const box = $(id);
+  if (!box || typeof box.querySelector !== 'function') return;
+  const tx = box.querySelector('.np-tx');
+  if (!tx) return;
+  const inner = (typeof tx.querySelector === 'function' ? tx.querySelector('span') : null) || tx;
+  const t = String(text == null ? '' : text);
+  if (inner.textContent !== t) inner.textContent = t;
+  box.title = t;                        // 滚不过来 / 被裁掉时，悬停还能看全
+  if (box.classList && box.classList.toggle) box.classList.toggle('on', !!on);
+  if (inner.style && typeof inner.style.removeProperty === 'function') inner.style.removeProperty('--np-dist');
+  if (tx.classList && tx.classList.remove) tx.classList.remove('roll');
+  // 先撤掉上一轮的滚动状态再量宽度：带着旧 transform 量出来的值不准
+  const over = (Number(inner.scrollWidth) || 0) - (Number(tx.clientWidth) || 0);
+  if (over > 6) {                       // 留 6px 容差，免得差一两个像素就在抖
+    if (inner.style && typeof inner.style.setProperty === 'function') {
+      inner.style.setProperty('--np-dist', (-over - 4) + 'px');
+    }
+    // 速度固定约 26px/s：距离越长给的时间越多，单位时间移动量一致，读起来才不别扭
+    if (inner.style) inner.style.animationDuration = Math.max(3, Math.round((over + 4) / 26)) + 's';
+    if (tx.classList && tx.classList.add) tx.classList.add('roll');
+  }
+}
+
 function setSpeaking(text) {
-  $('nowPlaying').textContent = '🔊 ' + text;
-  $('nowPlaying').classList.add('active');
+  npRender('npSpeech', text, true);
   document.title = `🔊 ${String(text).slice(0, 18)}`; // 切标签页也能看到在播什么
 }
 function setSpeakEnd() {
-  $('nowPlaying').textContent = '空闲';
-  $('nowPlaying').classList.remove('active');
+  npRender('npSpeech', '空闲', false);
   document.title = 'B站语音弹幕姬';
 }
 
@@ -718,6 +854,22 @@ function renderMusicStatus(st) {
       </div>`;
     }).join('');
   }
+
+  // ★状态条右段（音乐）★ 和中栏 #musicNow 分工不同：那个带暂停/切歌按钮、是**操作区**，
+  // 而且没歌时 display:none 整块消失；这条是**只读总览**，永远有字 —— 主播不用再猜
+  // "是没歌、还是队列空、还是功能被关了"。
+  // 放在函数末尾是为了复用上面已经算好的 q，不重复取一遍 st.queue。
+  if (st.current) {
+    const tt = st.current.title || '';
+    const ar = st.current.artist || '';
+    const by = st.current.uname ? '  ← ' + st.current.uname : '';
+    npRender('npMusic', (ar ? tt + ' - ' + ar : tt) + by, true);
+  } else if (q.length) {
+    npRender('npMusic', '队列 ' + q.length + ' 首等待', true);
+  } else {
+    // disabled 表示点歌总开关关着 —— 明说一句，别让人以为"程序卡了/坏了"
+    npRender('npMusic', st.disabled ? '点歌未启用' : '未放歌', false);
+  }
 }
 
 function renderMusicResults(tracks, kw) {
@@ -801,12 +953,25 @@ function renderOnlineResults(list, kw) {
 }
 
 function handleMusicResult(msg) {
+  // ★安全 P0-2 连带修复★ 服务端拒绝时回的是 `action: msg.type`（如 musicOnlineSearch、
+  // musicEnqueue），跟下面各分支认的 `action` 名（onlineSearch、enqueue）**对不上**。
+  // 结果就是：远端设备没带对口令，点搜索/点歌会完全静默，用户以为"卡住了/点了没反应"，
+  // 根本不知道是被鉴权拦了。统一在入口兜底一次，所有被拒操作都能看到原因。
+  if (msg.denied) {
+    const deniedReason = msg.reason || '需要面板口令';
+    addLog('err', '操作被拒：' + deniedReason);
+    // ★这条必须弹 toast★ 被鉴权拦下时界面上**什么都不会变**（按钮点下去毫无反应），
+    // 只写日志等于让主播自己翻日志猜发生了什么。远端设备/换了浏览器最容易踩这个。
+    toast('操作被拒绝', deniedReason);
+    return;
+  }
   if (msg.action === 'import') {
     if (msg.ok) {
       addLog('info', `🎵 导入歌库：新增 ${msg.added} 首，跳过 ${msg.skipped} 首，共 ${msg.total} 首`);
       musicSetLibraryInfo(msg.total || 0);
     } else {
       addLog('err', '导入歌库失败：' + (msg.reason || '未知原因'));
+      toast('导入歌库失败', msg.reason || '未知原因');
     }
   } else if (msg.action === 'onlineSearch') {
     if (msg.ok) {
@@ -814,6 +979,7 @@ function handleMusicResult(msg) {
       renderOnlineResults(msg.results, msg.kw);
     } else {
       addLog('err', '在线搜索失败：' + (msg.reason || '未知原因'));
+      toast('在线搜索失败', msg.reason || '未知原因');
       renderOnlineResults([], msg.kw);
     }
   } else if (msg.action === 'onlineEnqueue') {
@@ -822,6 +988,7 @@ function handleMusicResult(msg) {
       mqSend({ type: 'musicStatus' });
     } else {
       addLog('err', '在线点歌失败：' + (msg.reason || '未知原因'));
+      toast('在线点歌失败', msg.reason || '未知原因');
     }
   } else if (msg.action === 'onlineCleanCache') {
     if (msg.ok) {
@@ -835,14 +1002,24 @@ function handleMusicResult(msg) {
     } else addLog('err', '重扫音源失败：' + (msg.reason || '未知原因'));
   } else if (msg.action === 'enqueue') {
     if (msg.ok) addLog('info', `🎵 已点歌（队列第 ${msg.position} 位）`);
-    else addLog('err', '点歌失败：' + (msg.reason || '未知原因'));
+    else {
+      // 观众点歌被拒（队列满 / 冷却中 / 该观众已达上限）时主播必须知道 ——
+      // 否则弹幕在问"我的歌呢"，主播完全不知道发生过。
+      addLog('err', '点歌失败：' + (msg.reason || '未知原因'));
+      toast('点歌失败', msg.reason || '未知原因');
+    }
   } else if (msg.action === 'volume') {
     // 静默：音量是高频操作，不写日志免得刷屏
   }
 }
 
 function mqSend(obj) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) { addLog('err', '与服务未连接，操作失败'); return false; }
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    addLog('err', '与服务未连接，操作失败');
+    // 服务没连上时点任何按钮都没反应，是最容易让人"以为程序坏了"的情况，必须弹出来
+    toast('点歌机未连接', '和服务断开了，等重连成功后再操作');
+    return false;
+  }
   // 面板口令：本机操作服务端直接放行（不看这个字段）；
   // 局域网/其他设备做写操作时必须带对，否则服务端会回 denied
   if (obj && typeof obj === 'object' && $('musicOpPassword')) {
@@ -850,6 +1027,30 @@ function mqSend(obj) {
   }
   ws.send(JSON.stringify(obj));
   return true;
+}
+
+// ★v5.6★ HTTP 敏感接口（upload-font/open-overlay/close-overlay/diagnose）也纳入口令门槛，
+// 前端带 pwd 走 query，与服务端 httpOpAllowed 对应。本机服务端放行，远端必须带对。
+function apiPwd() {
+  return ($('musicOpPassword') ? $('musicOpPassword').value.trim() : '') || '';
+}
+/**
+ * HTTP 接口的统一口令头。
+ * ★为什么不用 URL 里的 ?pwd=★ 口令一旦进 URL，就会留在浏览器历史、书签、Referer
+ * 和被访问站点的日志里，地址栏下拉一眼可见。放进请求头 X-Panel-Key 后这些地方都看不到，
+ * 只有服务端能读。服务端 httpOpAllowed 已同步改成只认这个头。
+ * 本机（回环）操作服务端直接放行，压根不看这个头 —— 所以本机一律照常可用。
+ */
+function apiHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const p = apiPwd();
+  // ★必须 encodeURIComponent（中文口令的命门）★ HTTP 请求头的值只能是 ASCII/Latin-1，
+  // 直接把中文口令塞进头里会让 fetch 当场抛 TypeError（Invalid character in header
+  // content）——用户设了中文口令之后，远端设备上所有按钮会全部失效，而且报错还很难懂。
+  // 编码成 %XX 纯 ASCII 就安全了，服务端 httpOpAllowed 会 decodeURIComponent 解回来比对。
+  // ASCII 口令编码前后完全一样，所以对老口令天然兼容。
+  if (p) h['X-Panel-Key'] = encodeURIComponent(p);
+  return h;
 }
 
 function connectWs() {
@@ -877,7 +1078,8 @@ function connectWs() {
     if (skipAuto) sessionStorage.removeItem('dmj_skip_autoconnect');  // 消费一次，避免影响下次
     if (savedRoom && !skipAuto) {
       const savedCookie = localStorage.getItem('dmj_cookie') || '';
-      ws.send(JSON.stringify({ type: 'connect', roomId: savedRoom, cookie: savedCookie }));
+      // ★v5.6★ connect 已纳入 PANEL_OP_TYPES，远端要带口令 → 改走 mqSend（自动带 pwd），别裸 ws.send
+      mqSend({ type: 'connect', roomId: savedRoom, cookie: savedCookie });
       $('btnConnect').textContent = '断开';
     }
   };
@@ -885,6 +1087,12 @@ function connectWs() {
     clearInterval(wsPingTimer);
     setStatus('服务断开，自动重连中…');
     addLog('err', '与服务断开，5 秒后自动重连');
+    // ★主播自己点「断开」时不要弹错误提示★ 主动断开走 disconnect + reload，
+    // 会先置 dmj_skip_autoconnect=1。据此区分"意外断开"和"我要断开"——
+    // 否则他自己关的时候还被弹一个红框说"与服务断开"，纯属添乱。
+    if (sessionStorage.getItem('dmj_skip_autoconnect') !== '1') {
+      toast('与服务断开', '5 秒后自动重连；若一直连不上，确认弹幕姬程序是否还开着');
+    }
     setSpeakEnd(); // 断开立刻清空播报状态（避免残留正在念的文案）
     clearTimeout(wsReconnectTimer);
     // 用 setInterval 替代 setTimeout：setTimeout 在 Chrome 后台标签页会被节流到分钟级，导致永远连不上
@@ -919,6 +1127,9 @@ function connectWs() {
       if (['idle', 'disconnected', 'error'].includes(msg.state) && $('dmHealth')) { $('dmHealth').textContent = ''; }
     } else if (msg.type === 'error') {
       addLog('err', '⚠️ ' + msg.msg);
+      // 服务端主动报的错（连不上房间 / 认证失败 / 端口异常等）都是"你得马上知道"的级别。
+      // title 固定成一句话，不拼 msg —— 拼了每次都不一样，toast 的节流就失效了。
+      toast('弹幕姬报错', msg.msg);
     } else if (msg.type === 'suppressed') {
       // 防刷屏窗口拦截的弹幕，显示原因（避免误以为"没声音"是坏了）
       addLog('suppressed', msg);
@@ -1286,6 +1497,14 @@ function applyCfg(cfg) {
     const el = $(id);
     if (el && document.activeElement !== el && String(el.value) !== String(val)) el.value = val;
   };
+  // ★★v5.6 C7：这三个字段以前**完全没有回写**，是多设备配置互相覆盖的根因★★
+  // 复现：设备 A 把队列容量改成 20 → 设备 B 打开面板，输入框还停在这个 HTML 里的默认值 5
+  //      → B 随手切个音色就触发 sendConfig **全量推送** → 服务端被静默改回 5，A 那边也跟着变。
+  // 补回写后：面板一收到 cfg 就把服务端真实值填进输入框，之后全量推送出去的才是真值。
+  // 用 setIfDiff（带 activeElement 保护）：正在编辑的那个框不会被服务端回显打断。
+  if (cfg.queueCapacity != null) setIfDiff('queueCapacity', cfg.queueCapacity);
+  if (cfg.maxTextLength != null) setIfDiff('maxTextLength', cfg.maxTextLength);
+  if (cfg.enterNameMax != null) setIfDiff('enterNameMax', cfg.enterNameMax);
   if (cfg.musicVolume != null) setIfDiff('musicVolume', cfg.musicVolume);
   if (cfg.musicUserCooldown != null) setIfDiff('musicUserCooldown', cfg.musicUserCooldown);
   if (cfg.musicUserMax != null) setIfDiff('musicUserMax', cfg.musicUserMax);
@@ -1352,6 +1571,49 @@ function addLog(kind, data) {
   log.scrollTop = log.scrollHeight;
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+// ---- 失败提示 toast ----
+// 与 addLog 的分工：addLog 记「发生过什么」（流水账，全留），toast 只报「你现在得知道的事」。
+//
+// ★为什么必须节流★ 断线时 ws 会连续抛错（error + close + 重连失败…），真按条弹的话
+// 右上角会瞬间糊成一片，反而把真正要看的那条盖掉。所以：
+//   · 同一标题在 TOAST_THROTTLE_MS 内只弹一次
+//   · 同时最多 TOAST_MAX 条（超了掐最老的）
+// ★所以 title 里不要拼动态内容★ 比如别把错误码拼进 title —— 每次都不一样，节流就形同虚设。
+// 动态原因一律塞 detail，它不参与节流判断。
+const TOAST_MS = 5000;             // 单条存活时长
+const TOAST_THROTTLE_MS = 5000;    // 同标题最小间隔
+const TOAST_MAX = 3;               // 同屏最多几条
+const toastLastAt = {};            // 标题 → 上次弹出时间
+
+function toast(title, detail) {
+  const wrap = $('toastWrap');
+  if (!wrap) return;
+  const now = Date.now();
+  if (toastLastAt[title] && now - toastLastAt[title] < TOAST_THROTTLE_MS) return;
+  toastLastAt[title] = now;
+  // 极端情况下（title 都拼了变量）这张表会无限长大，超了 200 条就整体清一次，够用且省事
+  if (Object.keys(toastLastAt).length > 200) { for (const k in toastLastAt) delete toastLastAt[k]; }
+  while (wrap.children.length >= TOAST_MAX) wrap.removeChild(wrap.firstChild);
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = '<span class="ti">⚠️</span>' +
+    '<span class="tb"><b class="tt">' + escapeHtml(title) + '</b>' +
+    '<span class="td">' + escapeHtml(detail || '') + '</span></span>' +
+    '<span class="tc" title="关闭">✕</span>';
+  let closed = false;
+  function close() {
+    if (closed || !el.parentNode) return;
+    closed = true;
+    el.classList.add('out');
+    // 等退场动画走完再摘节点。用 setTimeout 而不是 animationend ——
+    // 页面在后台标签页时动画可能不跑，animationend 永远不来，节点就永久留着了。
+    setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 200);
+  }
+  el.addEventListener('click', close);
+  wrap.appendChild(el);
+  setTimeout(close, TOAST_MS);
+}
 
 // 渲染房间统计行（在线/人气/看过/赞/关注），缓存合并显示
 // ★v4.0 语义纠正★ 「在线」= ws 的 ONLINE_RANK_COUNT（真实时人数）；「人气」= get_info 的 data.online（加权热度）
@@ -1441,15 +1703,15 @@ function renderRoomStats() {
   $('fontFile').addEventListener('change', () => {
     const f = $('fontFile').files && $('fontFile').files[0];
     if (!f) return;
-    if (!/\.(ttf|otf)$/i.test(f.name)) { alert('仅支持 .ttf / .otf 字体文件'); return; }
-    if (f.size > 30 * 1024 * 1024) { alert('字体文件过大（上限约 30MB）'); return; }
+    if (!/\.(ttf|otf)$/i.test(f.name)) { toast('字体文件不支持', '仅接受 .ttf / .otf 格式，这个文件是：' + f.name); return; }
+    if (f.size > 30 * 1024 * 1024) { toast('字体文件过大', '上限约 30MB，这个文件 ' + Math.round(f.size / 1048576) + 'MB'); return; }
     const reader = new FileReader();
     reader.onload = () => {
       const base64 = String(reader.result || '').split(',')[1] || '';
-      if (!base64) { alert('读取字体文件失败'); return; }
+      if (!base64) { toast('字体文件读取失败', '文件可能被占用或损坏，换一个试试'); return; }
       fetch('/api/upload-font', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name: f.name, data: base64 }),
       }).then(r => r.json()).then(res => {
         if (res && res.ok) {
@@ -1457,9 +1719,9 @@ function renderRoomStats() {
           loadCustomFonts(res.family);   // 刷新列表并选中新字体
           sendConfig(); saveSettings();   // 同步透明窗/OBS + 本地保存
         } else {
-          alert('添加失败：' + ((res && res.msg) || '未知错误'));
+          toast('字体添加失败', (res && res.msg) || '未知错误');
         }
-      }).catch(() => { alert('上传失败，请确认弹幕姬服务已重启'); });
+      }).catch(() => { toast('字体上传失败', '请确认弹幕姬服务还在运行，重启后再试'); });
     };
     reader.readAsDataURL(f);
   });
@@ -1472,7 +1734,7 @@ function renderRoomStats() {
     if ($('btnConnect').textContent === '断开') {
       // 【断开 = 立即全停 + 刷新重置】先发 disconnect（服务端立刻清队列/PURGE/关连接，不等 ws 关闭——避免刷新窗口期第二句还在播）
       // 断开后刷新不自动重连，但保留房间号/Cookie（少爷要"断开后房间号别没"）
-      try { ws.send(JSON.stringify({ type: 'disconnect' })); } catch (e) {}
+      try { mqSend({ type: 'disconnect' }); } catch (e) {}
       sessionStorage.setItem('dmj_skip_autoconnect', '1');
       setTimeout(() => location.reload(), 150); // 给 ws 消息留发送时间
       return;
@@ -1483,10 +1745,11 @@ function renderRoomStats() {
     } else if (!/SESSDATA=/.test(cookie) || !/DedeUserID=/.test(cookie)) {
       addLog('err', '⚠️ Cookie 无效（缺少 SESSDATA 或 DedeUserID 字段），按游客模式连接；请重新扫码或复制完整 Cookie');
     }
-    ws.send(JSON.stringify({ type: 'connect', roomId, cookie }));
+    // ★v5.6★ 同 880 行：connect 要口令，走 mqSend
+    mqSend({ type: 'connect', roomId, cookie });
     $('btnConnect').textContent = '断开';
   };
-  $('btnTest').onclick = () => ws.send(JSON.stringify({ type: 'test' }));
+  $('btnTest').onclick = () => mqSend({ type: 'test' });
   // 一键健康体检：逐项检测运行环境，结果清单带修复建议（分享给别人"没声音"时先点这个）
   // 健康体检：抽成函数供「体检按钮」和「首次启动自动体检」共用
   async function runSelfcheck(firstRun) {
@@ -1497,8 +1760,11 @@ function renderRoomStats() {
     if (h3) h3.innerHTML = firstRun ? '🚀 首次启动自检' : '🩺 健康体检';
     body.innerHTML = '⏳ 检测中，约需 3~10 秒（含一次真实的晓晓合成测试）…';
     try {
-      const r = await fetch('/api/selfcheck');
-      if (!r.ok) throw new Error('HTTP ' + r.status);
+      // ★安全 P0-3★ 服务端已给 /api/selfcheck 加了口令门槛（本机放行、远端要口令头）。
+      // 口令走 X-Panel-Key 请求头（不进 URL），本机不带也照常能过。
+      const r = await fetch('/api/selfcheck', { headers: apiHeaders() });
+      // 403 单独给一句人能看懂的指引，别让远端设备只看到个光秃秃的 HTTP 403
+      if (!r.ok) throw new Error('HTTP ' + r.status + (r.status === 403 ? '（远端体检需要先在面板填对操作口令）' : ''));
       const j = await r.json();
       const icon = s => s === 'ok' ? '✅' : (s === 'warn' ? '⚠️' : '❌');
       const color = s => s === 'ok' ? '#4caf50' : (s === 'warn' ? '#f0a040' : '#e05a5a');
@@ -1523,7 +1789,7 @@ function renderRoomStats() {
     const btn = $('btnDanmaku');
     const opening = !overlayOpen;
     try {
-      const r = await fetch(opening ? '/api/open-overlay' : '/api/close-overlay');
+      const r = await fetch((opening ? '/api/open-overlay' : '/api/close-overlay'), { headers: apiHeaders() });
       const j = await r.json();
       if (j.ok) overlayOpen = opening;
       btn.textContent = overlayOpen ? '🪟 关闭透明窗' : '🪟 打开透明窗';
@@ -1531,6 +1797,9 @@ function renderRoomStats() {
       addLog(j.ok ? 'sys' : 'err', j.msg || (overlayOpen ? '已关闭透明弹幕窗' : '已打开透明弹幕窗'));
     } catch (e) {
       addLog('err', (opening ? '打开' : '关闭') + '透明弹幕窗失败: ' + e.message);
+      // 透明窗是 OBS 抓屏用的，失败时画面上什么都不出现，主播会以为"OBS 配置错了"，
+      // 实际是服务端没起来或 Electron 启动失败 —— 必须直接说出来
+      toast(opening ? '透明弹幕窗打不开' : '透明弹幕窗关不掉', e.message);
     }
   };
   // 一键复制浏览器源链接：拼当前 origin（端口自动跟随）+ 所选显示模式
@@ -1572,7 +1841,7 @@ function renderRoomStats() {
   // 导出诊断日志：下载 danmuji-diagnose.txt（含环境信息+完整诊断日志+事件记录），发给作者即可定位问题
   $('btnExportLog').onclick = async () => {
     try {
-      const r = await fetch('/api/diagnose');
+      const r = await fetch('/api/diagnose', { headers: apiHeaders() });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const blob = await r.blob();
       const a = document.createElement('a');
@@ -1622,7 +1891,7 @@ function renderRoomStats() {
       $('scanOverlay').style.display = 'flex';
       $('qrStatus').textContent = '用B站APP扫码，手机上确认登录';
       pollQr();
-    } catch (e) { addLog('err', '扫码失败: ' + e.message); }
+    } catch (e) { addLog('err', '扫码失败: ' + e.message); toast('二维码获取失败', e.message + '（检查网络或稍后再试）'); }
   };
   function pollQr() {
     clearTimeout(qrTimer);
@@ -1642,7 +1911,7 @@ function renderRoomStats() {
             $('qrStatus').textContent = '✅ 登录成功！正在重连...';
             addLog('info', '✅ B站扫码登录成功，Cookie 已保存，正在重连');
             setTimeout(() => {
-              try { ws.send(JSON.stringify({ type: 'connect', roomId: rid, cookie: j.cookie })); } catch (e) { /* 忽略 */ }
+              try { mqSend({ type: 'connect', roomId: rid, cookie: j.cookie }); } catch (e) { /* 忽略 */ }
               setTimeout(() => { $('scanOverlay').style.display = 'none'; }, 800);
             }, 500);
           } else {
@@ -2063,6 +2332,56 @@ document.addEventListener('visibilitychange', () => {
     pinned = null;
     document.querySelectorAll('.info').forEach(i => i.classList.remove('active'));
     hideTip();
+  });
+})();
+
+// ---- 右栏折叠分组 ----
+// 右栏三块（屏蔽设置 / 弹幕小窗 / 点歌机）叠起来很长，直播时想瞄一眼点歌队列得滚半天。
+// 现在点标题即可折叠，状态存 localStorage，下次打开保持。
+//
+// ★key 的三级兜底★ 优先 data-fold 属性（将来想固定 key 就加这个属性，最稳）；
+// 没有再退到标题文本（取 h2 的**第一个文本节点**，避开里面那个 ? 提示图标的 span 文字）；
+// 最后退到序号。任一层拿到空值都不会崩，最坏情况只是"折叠状态没被记住"。
+//
+// ★为什么点 ? 图标不会连带折叠★ tooltip 那段已经对 .info 的 click 调了 stopPropagation，
+// 事件走不到 h2 上，所以不用在这里额外判断 target。
+//
+// ★存档策略：只存"折起来的"★ 展开的一律不写。这样存档不会越用越大，
+// 而且将来新增/改名某一块时，缺省就是展开 —— 不会出现"面板打开一片光秃秃"的意外。
+(function initRightFold() {
+  const col = document.getElementById('colRight');
+  if (!col) return;
+  const cards = Array.prototype.slice.call(col.querySelectorAll(':scope > .card'));
+  const KEY = 'dmj_fold';
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { saved = {}; }
+
+  function persist() {
+    try {
+      const next = {};
+      cards.forEach(c => { if (c.classList.contains('folded') && c.dataset.foldKey) next[c.dataset.foldKey] = true; });
+      localStorage.setItem(KEY, JSON.stringify(next));
+    } catch (e) { /* localStorage 满/被禁：折叠照样能用，只是不记忆 */ }
+  }
+
+  cards.forEach((card, i) => {
+    const h2 = card.querySelector(':scope > h2');
+    if (!h2) return;
+    const titleText = ((h2.firstChild && h2.firstChild.nodeValue) || '').trim();
+    const key = card.dataset.fold || titleText || ('idx' + i);
+    card.dataset.foldKey = key;
+    // 只认 true：存档被写脏（比如手工改过）也不会把整栏全收起来
+    if (saved[key] === true) card.classList.add('folded');
+    h2.addEventListener('click', (ev) => {
+      // ★双保险：点「?」提示图标时不许折叠★
+      // tooltip 那段已经对 .info 的 click 调了 stopPropagation，但那是别处的既有逻辑 ——
+      // 万一将来被改动（或某浏览器冒泡行为不符预期），点提示就会把整块收起来，
+      // 表现为"我就想看个说明，结果卡片没了"。这里再判一次，成本几乎为零。
+      // 用 closest 而不是 ===，因为 ? 图标里的文字节点也可能成为 target。
+      if (ev && ev.target && typeof ev.target.closest === 'function' && ev.target.closest('.info')) return;
+      card.classList.toggle('folded');
+      persist();
+    });
   });
 })();
 </script>

@@ -28,7 +28,21 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-PYEXE = sys.executable
+def _pick_py():
+    """必须用装了 miniaudio 的解释器启动 music_player.py，否则进程一启动就 FATAL 退出，
+    stdin 立刻关闭 → proc.stdin.flush() 抛 OSError [Errno 22]，看起来像播放器崩了。
+    优先级与 server.js 的 findPython() 一致：DM_PYTHON → runtime/python → 当前解释器。
+    """
+    env_py = os.environ.get('DM_PYTHON')
+    if env_py and os.path.isfile(env_py):
+        return env_py
+    bundled = os.path.join(ROOT, 'runtime', 'python', 'python.exe')
+    if os.path.isfile(bundled):
+        return bundled
+    return sys.executable
+
+
+PYEXE = _pick_py()
 TMPDIR = os.path.join(ROOT, 'save', 'tmp', '_test-pause')
 
 PASS = []

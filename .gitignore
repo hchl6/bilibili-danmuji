@@ -18,3 +18,8 @@ Bili Danmu Bot.exe
 __pycache__/
 *.pyc
 *.pyo
+
+# 内部开发文档（2026-12-09）：仓库是 public，这两份含本机绝对路径、施工过程与
+# 已修安全漏洞的具体描述 —— 留在本地自用，不上传。
+交接-给DeepSeek.md
+待办-*.md

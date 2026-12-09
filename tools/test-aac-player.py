@@ -23,7 +23,39 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PYEXE = sys.executable
+def _pick_py():
+    """必须用装了 miniaudio / PyAV 的解释器，否则样本都生成不出来。
+    优先级与 server.js 的 findPython() 一致：DM_PYTHON → runtime/python → 当前解释器。
+    """
+    env_py = os.environ.get('DM_PYTHON')
+    if env_py and os.path.isfile(env_py):
+        return env_py
+    bundled = os.path.join(ROOT, 'runtime', 'python', 'python.exe')
+    if os.path.isfile(bundled):
+        return bundled
+    return sys.executable
+
+
+PYEXE = _pick_py()
+
+
+def _ensure_audio_runtime():
+    """当前解释器缺 PyAV 时，整个测试改用项目运行时重跑一遍。
+
+    样本是用 PyAV 在**测试自己的进程内**转码生成的（不是子进程），
+    所以光换被启动的子进程解释器救不了，必须整个重跑。
+    """
+    try:
+        import av  # noqa: F401
+        return
+    except Exception:
+        pass
+    if os.path.abspath(sys.executable) == os.path.abspath(PYEXE):
+        return
+    print('[提示] 当前解释器缺 PyAV，改用项目运行时重跑：%s' % PYEXE)
+    sys.stdout.flush()
+    r = subprocess.run([PYEXE, '-X', 'utf8', os.path.abspath(__file__)] + sys.argv[1:])
+    sys.exit(r.returncode)
 
 TMP_DIR = os.path.join(ROOT, 'save', 'tmp', '_test-aac')
 LONG_SEC = 180.0   # 长样本：验证 PyAV 能读出真实时长（不是 0）
@@ -389,4 +421,5 @@ def main():
 
 
 if __name__ == '__main__':
+    _ensure_audio_runtime()
     sys.exit(main())

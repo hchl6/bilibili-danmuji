@@ -86,6 +86,25 @@ check(panelOpAllowed(mkWs('192.168.1.5'), { type: 'config', pwd: 'abc123', cfg: 
 check(panelOpAllowed(mkWs('127.0.0.1'), { type: 'config', cfg: {} }, 'abc123'),
   'F5 本机改配置 → 放行（主播自己不受限）');
 
+// ============ G musicOnlineSearch 鉴权（安全 P0-2）============
+// 原注释写"只读查询故意不拦"，是误判：它不写本地文件，但每次都会真实出网
+// （onlineSearch + biliMusic.search 两路并发），且无频控 —— 同一 WiFi 可无口令
+// 高频刷，拿主播公网 IP 打 B站搜索，被风控后倒霉的是主播自己的点歌。
+console.log('\n[G] musicOnlineSearch 鉴权（安全 P0-2）');
+check(PANEL_OP_TYPES.has('musicOnlineSearch'), 'G1 musicOnlineSearch 已进保护集（不再裸奔）');
+check(!panelOpAllowed(mkWs('192.168.1.5'), { type: 'musicOnlineSearch', kw: '晴天' }, ''), 'G2 远端 + 没设口令 → 搜索被拒');
+check(!panelOpAllowed(mkWs('192.168.1.5'), { type: 'musicOnlineSearch', kw: '晴天' }, 'abc123'),
+  'G3 远端 + 设了口令但没带 → 搜索被拒');
+check(panelOpAllowed(mkWs('192.168.1.5'), { type: 'musicOnlineSearch', kw: '晴天', pwd: 'abc123' }, 'abc123'),
+  'G4 远端 + 口令正确 → 放行（功能没被砍死）');
+check(panelOpAllowed(mkWs('127.0.0.1'), { type: 'musicOnlineSearch', kw: '晴天' }, 'abc123'),
+  'G5 本机搜索 → 放行（主播自己不受限）');
+// ★同类缺口扫描★ 在线音源是一族操作，将来再漏一条就等于白修：
+// 凡是会出网的，必须四条全在保护集里。
+const ONLINE_OPS = ['musicOnlineSearch', 'musicOnlineEnqueue', 'musicOnlineCleanCache', 'musicOnlineReload'];
+const onlineLack = ONLINE_OPS.filter(t => !PANEL_OP_TYPES.has(t));
+check(onlineLack.length === 0, `G6 ${ONLINE_OPS.length} 个在线音源操作全部受保护`, onlineLack.join(',') || '全覆盖');
+
 // ============ 汇总 ============
 console.log('\n' + '='.repeat(78));
 console.log(`结果：${PASS} 通过 / ${FAIL} 失败 / 共 ${PASS + FAIL}`);

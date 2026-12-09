@@ -22,10 +22,17 @@ echo ==============================================
 echo    Stop Bilibili Danmaku Bot (port %PORT%)
 echo ==============================================
 
-REM ---- 1. Kill whatever is listening on the real port ----
-for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":%PORT%" ^| findstr LISTEN') do (
-  taskkill /F /PID %%P >nul 2>&1 && echo   Stopped server PID %%P
-)
+REM ---- 1. Stop the listener on the real port (but verify it is OUR server) ----
+REM [v5.6 C6] The old line was `findstr ":%PORT%"` - a SUBSTRING match. With
+REM PORT=3000 it also hit :30000 and :13000, and then killed that PID with no
+REM questions asked. On a machine with such a program running, this script used
+REM to kill an innocent process.
+REM Now: get the exact port via Get-NetTCPConnection, then cross-check the owner.
+REM It is only killed when it looks like OUR server (node.exe under this folder,
+REM or a node.exe whose command line mentions server.js). Anything else is left
+REM alone and reported, so clicking "stop" can never hurt another program.
+set "DPORT=%PORT%"
+powershell -NoProfile -Command "$port = 0; [void][int]::TryParse($env:DPORT, [ref]$port); if ($port -le 0) { return }; $d = $env:BOTDIR; $conns = @(); try { $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop } catch { $conns = @() }; foreach ($c in $conns) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $c.OwningProcess) -ErrorAction SilentlyContinue; if (-not $p) { continue }; $ours = ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase)) -or ($p.CommandLine -and $p.CommandLine.Contains($d)) -or ($p.Name -eq 'node.exe' -and $p.CommandLine -and $p.CommandLine.Contains('server.js')); if ($ours) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host ('  Stopped server PID ' + $p.ProcessId) } else { Write-Host ('  Port ' + $port + ' is held by another program (PID ' + $p.ProcessId + ') - left untouched') } }"
 
 REM ---- 2. Kill every node/python launched from THIS folder (orphans included) ----
 REM Match by ExecutablePath prefix first (node may be started with a relative path, in which

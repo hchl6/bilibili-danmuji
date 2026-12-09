@@ -13,11 +13,18 @@ echo   Uninstall Bilibili Danmaku Bot
 echo ==============================================
 echo.
 
-REM ---- 1. Stop ALL bot processes (port 3000 + any node/python from this folder) ----
+REM ---- 1. Stop ALL bot processes (real port + any node/python from this folder) ----
 echo [1/4] Stopping bot processes...
-for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":3000" ^| findstr LISTEN') do (
-  taskkill /F /PID %%P >nul 2>&1 && echo   Stopped server PID %%P
-)
+REM [v5.6 C6] Old code hardcoded ":3000" with a SUBSTRING match and killed the
+REM port owner unconditionally. Two fixes: (a) read the REAL port from
+REM save\port.txt (server.js falls back to another port when 3000 is taken, and
+REM then the old code matched nothing), (b) verify the process is ours before
+REM killing it, so an unrelated program on that port is never touched.
+set "PORT=3000"
+if exist "%~dp0save\port.txt" for /f "usebackq delims=" %%A in ("%~dp0save\port.txt") do set "PORT=%%A"
+echo %PORT%| findstr /r "^[0-9][0-9]*$" >nul || set "PORT=3000"
+set "DPORT=%PORT%"
+powershell -NoProfile -Command "$port = 0; [void][int]::TryParse($env:DPORT, [ref]$port); if ($port -le 0) { return }; $d = $env:BOTDIR; $conns = @(); try { $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop } catch { $conns = @() }; foreach ($c in $conns) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $c.OwningProcess) -ErrorAction SilentlyContinue; if (-not $p) { continue }; $ours = ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase)) -or ($p.CommandLine -and $p.CommandLine.Contains($d)) -or ($p.Name -eq 'node.exe' -and $p.CommandLine -and $p.CommandLine.Contains('server.js')); if ($ours) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host ('  Stopped server PID ' + $p.ProcessId) } else { Write-Host ('  Port ' + $port + ' is held by another program (PID ' + $p.ProcessId + ') - left untouched') } }"
 REM Kill every node/python belonging to THIS bot folder (covers: vbs-hidden node,
 REM player.py, orphan processes) - otherwise the exe files inside runtime\ are
 REM locked and the folder cannot be fully deleted.

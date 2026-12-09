@@ -36,7 +36,45 @@ MUSIC_DIR = next(
      if _count_audio(d) > 0),
     os.path.join(ROOT, 'save', 'music'),
 )
-PYEXE = sys.executable
+def _pick_py():
+    """播放测试必须用装了 miniaudio / PyAV 的解释器，否则 T2~T5 全假失败。
+
+    踩过的坑：原来直接用 sys.executable，于是在 bash 里 `python tools/test-music-player.py`
+    拿到的是 WorkBuddy 的全局 Python（没有 miniaudio），T2/T3/T4/T5 全报
+    「stderr 无 play 日志」「No module named 'miniaudio'」，看起来像播放器坏了，
+    其实只是解释器选错。真正的运行环境永远是项目自带的 runtime/python。
+    优先级与 server.js 的 findPython() 一致：DM_PYTHON → runtime/python → 当前解释器。
+    """
+    env_py = os.environ.get('DM_PYTHON')
+    if env_py and os.path.isfile(env_py):
+        return env_py
+    bundled = os.path.join(ROOT, 'runtime', 'python', 'python.exe')
+    if os.path.isfile(bundled):
+        return bundled
+    return sys.executable
+
+
+PYEXE = _pick_py()
+
+
+def _ensure_audio_runtime():
+    """当前解释器缺 miniaudio 时，整个测试改用项目运行时重跑一遍。
+
+    为什么必须重跑整个测试、而不是只把被启动的子进程换成 PYEXE：
+    T2.2 要在**测试自己的进程内** import miniaudio 裁剪真实音频，
+    光换子进程解释器救不了它，只会剩 T2.2 一项永远假失败。
+    """
+    try:
+        import miniaudio  # noqa: F401
+        return
+    except Exception:
+        pass
+    if os.path.abspath(sys.executable) == os.path.abspath(PYEXE):
+        return   # 已经是项目运行时却仍缺 miniaudio → 交给各测试项自己报错，别再套娃
+    print('[提示] 当前解释器缺 miniaudio，改用项目运行时重跑：%s' % PYEXE)
+    sys.stdout.flush()
+    r = subprocess.run([PYEXE, '-X', 'utf8', os.path.abspath(__file__)] + sys.argv[1:])
+    sys.exit(r.returncode)
 
 PASS = []
 FAIL = []
@@ -450,4 +488,5 @@ def main():
 
 
 if __name__ == '__main__':
+    _ensure_audio_runtime()
     sys.exit(main())

@@ -32,7 +32,12 @@ function extractFn(name) {
   return null;
 }
 
-const need = ['mqEsc', 'renderMusicStatus', 'renderMusicResults', 'musicSetLibraryInfo'];
+// ★npRender / setSpeaking / setSpeakEnd 必须一起抽★
+// renderMusicStatus 末尾会调 npRender 更新状态条右段；只抽 renderMusicStatus 不抽它，
+// 测试会在运行时抛 `npRender is not defined` 直接崩在加载阶段。
+// setSpeaking / setSpeakEnd 是真正被业务（WS 消息）调用的入口 —— 只测 npRender 属于
+// 「函数测了接线没测」，所以这两个也抽出来当入口验。
+const need = ['mqEsc', 'renderMusicStatus', 'renderMusicResults', 'musicSetLibraryInfo', 'npRender', 'setSpeaking', 'setSpeakEnd'];
 const parts = [];
 const missing = [];
 for (const fn of need) {
@@ -48,14 +53,50 @@ check(missing.length === 0, 'R0 渲染函数全部提取成功', missing.length 
 
 // 最小 DOM stub
 const els = {};
-function makeEl(id) {
-  return {
+/**
+ * 最小元素 stub。
+ * ★style 必须带 setProperty / removeProperty★ npRender 用它们写 `--np-dist`；
+ *   真 DOM 的 style 是 CSSStyleDeclaration，只给个 `{}` 会 TypeError。
+ * ★classList 必须带 add / remove★ 同理，真 classList 有这两个方法（原来只做了 toggle/contains）。
+ * ★querySelector 只在传了 children 时才挂★ 不传就保持"没有这个方法"的形态 ——
+ *   npRender 内部对它的缺失做了防御，正好被其余元素一并验到。
+ */
+function makeEl(id, opts) {
+  const o = opts || {};
+  const el = {
     id, innerHTML: '', textContent: '', title: '', value: '',
-    style: {},
-    classList: { _s: new Set(), toggle(c, v) { v ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+    scrollWidth: o.scrollWidth || 0,
+    clientWidth: o.clientWidth || 0,
+    style: {
+      _p: {},
+      setProperty(k, v) { this._p[k] = v; },
+      removeProperty(k) { delete this._p[k]; },
+    },
+    classList: {
+      _s: new Set(),
+      toggle(c, v) { v ? this._s.add(c) : this._s.delete(c); },
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
   };
+  if (o.children) el.querySelector = sel => o.children[sel] || null;
+  return el;
 }
 ['musicResults', 'musicNow', 'musicNowTitle', 'musicNowBy', 'musicQueue', 'musicQueueInfo', 'musicLibInfo'].forEach(id => { els[id] = makeEl(id); });
+
+// ---- 播放状态条（双段）----
+// 造三层，因为 npRender 的滚动判定正好架在这三层上：
+//   最内 span 的 scrollWidth（内容实际宽度）　vs　中间 .np-tx 的 clientWidth（可视宽度）
+// 外层 .np-seg 只负责 classList（on 高亮）和 title。
+function npLane() {
+  const inner = makeEl('inner');
+  const tx = makeEl('tx', { children: { span: inner } });
+  return { inner, tx };
+}
+const npSP = npLane(), npMU = npLane();
+els['npSpeech'] = makeEl('npSpeech', { children: { '.np-tx': npSP.tx } });
+els['npMusic'] = makeEl('npMusic', { children: { '.np-tx': npMU.tx } });
 
 const ctx = {
   console,
@@ -66,7 +107,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 
-const code = parts.join('\n\n') + '\n;globalThis.__mqEsc = mqEsc; globalThis.__renderResults = renderMusicResults; globalThis.__renderStatus = renderMusicStatus; globalThis.__setLib = musicSetLibraryInfo;';
+const code = parts.join('\n\n') + '\n;globalThis.__mqEsc = mqEsc; globalThis.__renderResults = renderMusicResults; globalThis.__renderStatus = renderMusicStatus; globalThis.__setLib = musicSetLibraryInfo; globalThis.__npRender = npRender; globalThis.__setSpeaking = setSpeaking; globalThis.__setSpeakEnd = setSpeakEnd;';
 try {
   vm.runInContext(code, ctx);
   ok('R1 渲染函数在 stub 环境加载成功');
@@ -148,6 +189,89 @@ try {
   ctx.__renderStatus({ libraryCount: 5, playing: true, current: { title: '', artist: '' }, queue: [{ pos: 1, title: '', artist: '', uname: '' }], size: 1 });
   ok('D4 空字符串歌名不崩');
 } catch (e) { ng('D4 空字符串', e.message); }
+
+// ============ N 播放状态条（双段：朗读 | 音乐）============
+// ★这一组是「改了 UI 就必须有新断言」的落实处★
+// 原来的状态显示分散在 #nowPlaying（朗读）与 #musicNow（音乐），且**没有任何断言盯着它们**。
+// 这次合并成 #npBar 两段 —— 如果只靠"跑一遍老测试全绿"是**完全测不到**的：
+// 老测试只断言 musicNow 的 display 和标题，而我改的是它的邻居。
+// 每改一处先自问「哪条断言会因为我改错而变红」，答不上来就说明压根没测。
+console.log('\n[N] 播放状态条（双段：朗读 | 音乐）');
+
+const npSp = els['npSpeech'], npMu = els['npMusic'];
+const spTx = npSP.tx, spIn = npSP.inner, muTx = npMU.tx, muIn = npMU.inner;
+
+// 每次断言前把两段重置回初始，避免上一条留下的 roll / --np-dist 污染下一条
+function npResetAll() {
+  spIn.textContent = ''; spTx.classList.remove('roll'); spIn.style._p = {};
+  muIn.textContent = ''; muTx.classList.remove('roll'); muIn.style._p = {};
+  spIn.scrollWidth = 0; spTx.clientWidth = 0;
+  muIn.scrollWidth = 0; muTx.clientWidth = 0;
+}
+
+// --- 左段：朗读（走真业务入口 setSpeaking / setSpeakEnd，不是直接调 npRender）---
+npResetAll();
+ctx.__setSpeaking('小明：这歌真好听');
+check(spIn.textContent === '小明：这歌真好听', 'N1 朗读开始 → 左段显示内容', spIn.textContent);
+check(npSp.classList.contains('on'), 'N2 朗读中左段高亮');
+check(npSp.title === '小明：这歌真好听', 'N3 完整文本写进 title（滚不过来时悬停可看全）', npSp.title);
+ctx.__setSpeakEnd();
+check(spIn.textContent === '空闲', 'N4 朗读结束 → 左段回「空闲」', spIn.textContent);
+check(!npSp.classList.contains('on'), 'N5 朗读结束左段取消高亮');
+
+// --- 右段：音乐三种状态（在播 / 有队列 / 全空闲 / 功能关闭）---
+npResetAll();
+ctx.__renderStatus({ libraryCount: 5, playing: true, current: { title: '光年之外', artist: '邓紫棋', uname: '观众甲' }, queue: [], size: 0 });
+check(muIn.textContent === '光年之外 - 邓紫棋  ← 观众甲', 'N6 在播 → 「歌名 - 歌手 ← 点歌人」', muIn.textContent);
+check(npMu.classList.contains('on'), 'N7 在播时右段高亮');
+
+npResetAll();
+ctx.__renderStatus({ libraryCount: 5, playing: false, current: null, queue: [{ pos: 1, title: 'A', artist: '', uname: 'u' }], size: 1 });
+check(muIn.textContent === '队列 1 首等待', 'N8 没歌但有队列 → 报队列数（不再静默消失）', muIn.textContent);
+check(npMu.classList.contains('on'), 'N9 有歌在排队也算"有事"→ 高亮');
+
+npResetAll();
+ctx.__renderStatus({ libraryCount: 5, playing: false, current: null, queue: [], size: 0 });
+check(muIn.textContent === '未放歌', 'N10 彻底空闲 → 「未放歌」', muIn.textContent);
+check(!npMu.classList.contains('on'), 'N11 彻底空闲右段不高亮');
+
+npResetAll();
+ctx.__renderStatus({ libraryCount: 5, playing: false, current: null, queue: [], size: 0, disabled: true });
+check(muIn.textContent === '点歌未启用', 'N12 点歌总开关关着 → 明说「未启用」（别误导成普通空闲）', muIn.textContent);
+
+// --- 滚动行为：超长才滚（"轮播"的核心，也是最容易写成"一律滚"的地方）---
+npResetAll();
+spIn.scrollWidth = 300; spTx.clientWidth = 100;     // 内容 300 > 可视 100
+ctx.__setSpeaking('这是一条特别长的弹幕内容用来把可视区域撑满看看会不会滚');
+check(spTx.classList.contains('roll'), 'N13 内容超宽 → 加 roll（开始来回滚）');
+const npDist = String(spIn.style._p['--np-dist']);
+check(/^-\d+px$/.test(npDist) && parseInt(npDist, 10) <= -200,
+  'N14 写入负向滚动距离（把超出的部分移进可视区）', npDist);
+check(/s$/.test(String(spIn.style.animationDuration)), 'N15 设了动画时长（距离越长走得越久，速度恒定）', String(spIn.style.animationDuration));
+
+npResetAll();
+spIn.scrollWidth = 50; spTx.clientWidth = 100;      // 内容比可视还窄
+ctx.__setSpeaking('短');
+check(!spTx.classList.contains('roll'), 'N16 内容不超宽 → 不加 roll（短文字晃起来很干扰）');
+check(!spIn.style._p['--np-dist'], 'N17 不超宽时没有残留的滚动距离');
+
+npResetAll();
+spIn.scrollWidth = 300; spTx.clientWidth = 100;
+ctx.__setSpeaking('很长很长很长很长很长很长很长的内容');
+check(spTx.classList.contains('roll'), 'N18 （前置）超长时进入滚动');
+spIn.scrollWidth = 20;                              // 内容变短了
+ctx.__setSpeaking('短');
+check(!spTx.classList.contains('roll'), 'N19 超长变短后滚动必须停（不残留无意义的动画）');
+
+// --- 防御：真 DOM 之外的最小 stub（没有 querySelector）不许把测试拖崩 ---
+try {
+  ctx.__npRender('musicNow', '测试', true);   // musicNow 是没挂 children 的裸元素
+  ok('N20 目标元素缺 querySelector 时不崩（防御生效）');
+} catch (e) { ng('N20 缺 querySelector 防御', e.message); }
+try {
+  ctx.__npRender('根本不存在这个元素', 'x', true);
+  ok('N21 目标元素不存在时不崩');
+} catch (e) { ng('N21 元素不存在防御', e.message); }
 
 // ============ 汇总 ============
 console.log('\n' + '='.repeat(72));

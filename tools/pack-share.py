@@ -95,13 +95,18 @@ def strip_azure_option(html, ver=''):
     html3 = html3.replace("engine === 'edge' || engine === 'sapi' || engine === 'azure'",
                           "engine === 'edge' || engine === 'sapi'")
 
-    # 3) 版本徽标的 tooltip 换掉 Azure 描述
-    #    为什么：入口裁了但 tooltip 还写"新增 Azure 官方引擎（48 个中文音色）"，
+    # 3) 版本徽标的 tooltip：**只在它真的还提着 Azure 时**才换掉
+    #    原本为什么要换：入口裁了但 tooltip 还写"新增 Azure 官方引擎（48 个中文音色）"，
     #    用户鼠标往版本号上一放就找不着 Azure 在哪 —— 自己给自己挖坑。
+    #    为什么要加条件（2026-12-09，v6.1）：从 v5.x 起 tooltip 换成了当版更新说明，
+    #    v6.1 的 445 字 tooltip 压根没提 Azure。此时再无条件替换，就把**准确的当版说明**
+    #    换成一段 v4.x 时代的固定文案 —— 收包人看到的全是过期信息，比不写更误导。
+    #    判据：当前 tooltip 文本里出现 "Azure" 才替换，否则原样保留。
     tip = ('v%s · 14 个免费中文音色（含东北/陕西/粤语/台湾腔）'
            '+ 链路健康度显示（区分房间冷清和程序坏了）'
            '+ 中文路径与编码加固' % ver) if ver else ''
-    if tip:
+    m_ver_tip = re.search(r'<span class="ver" title="([^"]*)"', html3)
+    if tip and m_ver_tip and 'Azure' in m_ver_tip.group(1):
         html3 = re.sub(r'(<span class="ver" title=")[^"]*(">)',
                        lambda m: m.group(1) + tip + m.group(2), html3, count=1)
 

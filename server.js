@@ -19,7 +19,7 @@ const { LxHost } = require('./lib/lx-host');
 const { OnlineMusic } = require('./lib/online-music');
 // B 站视频音源（v5.2+）：兜底源。不走洛雪脚本，脚本全废时它照样能用
 const { BiliMusic } = require('./lib/bili-music');
-const { PANEL_OP_TYPES, wsIsLocal, panelOpAllowed: panelOpAllowedByPwd } = require('./lib/panel-auth');
+const { PANEL_OP_TYPES, wsIsLocal, isLocalAddress, panelOpAllowed: panelOpAllowedByPwd } = require('./lib/panel-auth');
 
 const PORT = process.env.PORT || 3000;
 const BILI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36';
@@ -79,7 +79,10 @@ async function biliQrcodePoll(key) {
   if (qrCookieJar) headers['Cookie'] = qrCookieJar;
   const res = await fetch(`https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=${key}&source=main-fe-header`, { headers });
   const j = await res.json();
-  log('扫码poll:', JSON.stringify(j).slice(0, 160));
+  // ★v5.6 安全 A5★ 原来 log 整个响应体：data.url 里可能嵌着登录 Cookie（下面"方式1/方式2"的
+  // 注释本身就写了这点）→ 凭证进 diagnose.log，再被导出就泄漏。只记状态码足够排查了。
+  const pollStatus = (j.data && typeof j.data.code === 'number') ? j.data.code : j.code;
+  log('扫码poll: 状态码 ' + pollStatus);
   // B站状态码在 data.code（外层 code 恒为 0）：86101 未扫码 / 86090 已扫未确认 / 86038 过期 / 0 成功
   const status = (j.data && typeof j.data.code === 'number') ? j.data.code : j.code;
   if (status === 0 && j.data && j.data.url) {
@@ -220,7 +223,8 @@ const state = {
     // 空 = 远端一律禁止操作（安全默认，绝不默认放行）
     musicOpPassword: '',
   },
-  client: null,       // 浏览器连接
+  // ★P2-2 已删死字段 state.client★ 原来这里有个 `client: null`，只在设值和清理处出现，
+  // 真正的消息发送走的是 wss.clients 遍历，从没有任何地方读取它 —— 纯占位，删掉不影响行为。
   browserGone: false, // 浏览器页面是否已关闭（关闭期间静默播报）
   danmaku: null,      // B站弹幕连接
   synthQueue: [],     // 合成队列
@@ -242,6 +246,7 @@ const state = {
   dmStatsSince: 0,    // 本次连接起始时间（算"已监听 N 分钟"）
   likeCounter: 0,     // 本场新增点赞计数（ws LIKE_INFO_V3_CLICK 累计）
   sessionId: 0,       // 会话代数：每次 stopAll/换房间 +1，异步放行（仅朗读关注）落地前比对，防旧会话事件在新会话出声
+  connectSeq: 0,      // connectRoom 调用代次（v5.6 C4）：每次调用 +1；每个 await 落地后比对，被取代的那次自己收摊退出
 };
 
 // ---------------- 运行数据目录 ----------------
@@ -279,20 +284,135 @@ function broadcastCfg() {
   for (const k of NO_BROADCAST_FIELDS) delete out[k];
   return out;
 }
+/**
+ * ★v5.6 防崩溃 B4★ 配置数值清洗（唯一入口）。
+ *
+ * 为什么抽出来：这套兜底原来**只写在收 WS config 的分支里**，而 config.json 是启动时
+ * 由 loadConfig() 直接灌进 state.cfg 的 —— 数值完全没校验。
+ * 最典型的炸法：queueCapacity 写成 0 → pumpSynth 里
+ *   `while (state.synthQueue.length >= state.cfg.queueCapacity)` 在空数组上恒真
+ *   → 死循环 → 第一条弹幕就把整个进程冻死（CPU 100%、面板无响应、日志停在最后一行）。
+ * 而且是**启动即冻**，根本看不出是配置的锅；手改过 config.json、断电写坏、旧版本残留都可能撞上。
+ *
+ * 规矩：loadConfig() 之后、收 config 之后，都必须过这一个函数。别再各写一份 —— 两份必然漂移，
+ * 到时候又会出现"面板改了有效、改配置文件无效"这种谁也说不清的毛病。
+ */
+function sanitizeConfig() {
+  // 防刷屏窗口兜底：非法值恢复默认 0（不防刷屏）
+  const dw = state.cfg.dedupWindowMs;
+  if (typeof dw !== 'number' || isNaN(dw) || dw < 0 || dw > 999000) state.cfg.dedupWindowMs = 0;
+  // 音量兜底：非法值恢复 50
+  const v = state.cfg.volume;
+  if (typeof v !== 'number' || isNaN(v) || v < 0 || v > 100) state.cfg.volume = 50;
+  // 屏蔽词兜底：非数组恢复 []（空列表=不屏蔽）
+  if (!Array.isArray(state.cfg.blockWords)) state.cfg.blockWords = [];
+  // 尾词兜底：非字符串/超长恢复 '喵'
+  if (typeof state.cfg.tailWord !== 'string' || state.cfg.tailWord.length > 10) state.cfg.tailWord = '喵';
+  // 弹幕小窗模式兜底：非 list/fly 恢复 list
+  if (state.cfg.danmakuMode !== 'list' && state.cfg.danmakuMode !== 'fly') state.cfg.danmakuMode = 'list';
+  // 弹幕小窗外观兜底
+  const dfs = state.cfg.danmakuFontSize;
+  if (typeof dfs !== 'number' || isNaN(dfs) || dfs < 12 || dfs > 96) state.cfg.danmakuFontSize = 32;
+  if (typeof state.cfg.danmakuColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(state.cfg.danmakuColor)) state.cfg.danmakuColor = '#ffffff';
+  if (typeof state.cfg.danmakuRandomColor !== 'boolean') state.cfg.danmakuRandomColor = false;
+  if (typeof state.cfg.danmakuFont !== 'string' || !state.cfg.danmakuFont.trim()) state.cfg.danmakuFont = 'Microsoft YaHei';
+  // 队列容量兜底：1-999 整数；非法恢复 5
+  const qc = state.cfg.queueCapacity;
+  if (typeof qc !== 'number' || isNaN(qc) || qc < 1 || qc > 999) state.cfg.queueCapacity = 5;
+  // 最长字数兜底：1-30 整数；非法恢复 30（与前端默认一致）
+  const mtl = state.cfg.maxTextLength;
+  if (typeof mtl !== 'number' || isNaN(mtl) || mtl < 1 || mtl > 30) state.cfg.maxTextLength = 30;
+  // 进场昵称长度兜底：1-20 整数；非法恢复 20
+  const enm = state.cfg.enterNameMax;
+  if (typeof enm !== 'number' || isNaN(enm) || enm < 1 || enm > 20) state.cfg.enterNameMax = 20;
+  // 过滤规则开关兜底：非布尔恢复默认（空弹幕 on / 表情 off / 仅关注 on）
+  if (typeof state.cfg.filterEmptyDanmaku !== 'boolean') state.cfg.filterEmptyDanmaku = true;
+  if (typeof state.cfg.filterEmojiDanmaku !== 'boolean') state.cfg.filterEmojiDanmaku = false;
+  if (typeof state.cfg.readFollowOnly !== 'boolean') state.cfg.readFollowOnly = false;
+  if (typeof state.cfg.readFollowing !== 'boolean') state.cfg.readFollowing = false;
+  if (typeof state.cfg.priorityGift !== 'boolean') state.cfg.priorityGift = true; // 打赏插队默认开
+  // Azure 额度分级兜底：非布尔恢复 false（默认全部走 Azure）
+  if (typeof state.cfg.azureHighValueOnly !== 'boolean') state.cfg.azureHighValueOnly = false;
+  // Azure 区域兜底：非字符串/空 → eastasia（填错区域会导致全部 403）
+  if (typeof state.cfg.azureRegion !== 'string' || !state.cfg.azureRegion.trim()) state.cfg.azureRegion = 'eastasia';
+  // Azure 限流兜底：1-200 整数
+  const arl = Number(state.cfg.azureRateLimit);
+  if (!Number.isFinite(arl) || arl < 1 || arl > 200) state.cfg.azureRateLimit = 20;
+  // 音色兜底（全局 + 分事件统一）：非法/不存在的音色名拉回合法值，防历史假音色残留导致合成失败落 SAPI
+  sanitizeVoiceConfig();
+  // ---- 点歌机配置兜底（非法值一律拉回默认，防前端传脏数据把队列规则搞乱）----
+  // ★注意本函数的边界★：这里只做「数值/类型归一化」，不产生任何副作用。
+  // 「开关变了要通知音乐进程」（musicService.stop/setVolume）属于联动，留在收 config 的分支里做，
+  // 因为它需要对比 oldMusicEnabled / oldMusicVolume —— 那是调用方的上下文，函数里拿不到。
+  if (typeof state.cfg.musicEnabled !== 'boolean') state.cfg.musicEnabled = false;
+  const mv = Number(state.cfg.musicVolume);
+  state.cfg.musicVolume = (Number.isFinite(mv) && mv >= 0 && mv <= 100) ? Math.round(mv) : 80;
+  // 【已弃用 v5.0】闪避等级固定 4%，这里只做存档归一化，运行时不再读它
+  const mdl = Number(state.cfg.musicDuckLevel);
+  state.cfg.musicDuckLevel = (Number.isFinite(mdl) && mdl >= 0 && mdl <= 100) ? Math.round(mdl) : 4;
+  const muc = Number(state.cfg.musicUserCooldown);
+  state.cfg.musicUserCooldown = (Number.isFinite(muc) && muc >= 0 && muc <= 3600) ? Math.round(muc) : 120;
+  const mum = Number(state.cfg.musicUserMax);
+  // 每人上限 1-10（少爷 2026-11-13 定：每人最多 10 首）
+  state.cfg.musicUserMax = (Number.isFinite(mum) && mum >= 1 && mum <= 10) ? Math.round(mum) : 1;
+  const mqm = Number(state.cfg.musicQueueMax);
+  // 总池子上限 20 首
+  state.cfg.musicQueueMax = (Number.isFinite(mqm) && mqm >= 1 && mqm <= 20) ? Math.round(mqm) : 20;
+  const mtc = Number(state.cfg.musicTrackCooldown);
+  state.cfg.musicTrackCooldown = (Number.isFinite(mtc) && mtc >= 0 && mtc <= 1440) ? Math.round(mtc) : 0;
+  if (!Array.isArray(state.cfg.musicBlockTitles)) state.cfg.musicBlockTitles = [];
+  if (!Array.isArray(state.cfg.musicBlockArtists)) state.cfg.musicBlockArtists = [];
+  // v5.0：旧总开关 → 两个细分开关。老配置里如果 musicReadDanmaku=false（他关过播报），
+  // 两个新开关继承为 false，别让升级后突然开始念；之后只认新字段。
+  if (typeof state.cfg.musicReadDanmaku !== 'boolean') state.cfg.musicReadDanmaku = true;
+  if (typeof state.cfg.musicTtsOk !== 'boolean') state.cfg.musicTtsOk = state.cfg.musicReadDanmaku !== false;
+  if (typeof state.cfg.musicTtsFail !== 'boolean') state.cfg.musicTtsFail = state.cfg.musicReadDanmaku !== false;
+  if (typeof state.cfg.musicAllowSameSong !== 'boolean') state.cfg.musicAllowSameSong = false;
+  // 权限矩阵兜底：字段缺失/类型不对一律回到「只勾房管」（绝不能因为脏数据变成默认放开）
+  ['musicPermSkip', 'musicPermPause', 'musicPermClear', 'musicPermVolume'].forEach(k => {
+    const v = (state.cfg[k] && typeof state.cfg[k] === 'object') ? state.cfg[k] : {};
+    state.cfg[k] = {
+      admin: typeof v.admin === 'boolean' ? v.admin : true,
+      fan: typeof v.fan === 'boolean' ? v.fan : false,
+      guest: typeof v.guest === 'boolean' ? v.guest : false,
+    };
+  });
+  // 点歌权限单独兜底：★默认三个全开★，因为 v4.5 之前点歌对所有人开放，
+  // 跟着上面那套默认（只勾房管）会把观众的嘴一下堵上 —— 那是行为倒退，不是修复。
+  {
+    const pa = (state.cfg.musicPermAdd && typeof state.cfg.musicPermAdd === 'object') ? state.cfg.musicPermAdd : {};
+    state.cfg.musicPermAdd = {
+      admin: typeof pa.admin === 'boolean' ? pa.admin : true,
+      fan: typeof pa.fan === 'boolean' ? pa.fan : true,
+      guest: typeof pa.guest === 'boolean' ? pa.guest : true,
+    };
+  }
+  if (typeof state.cfg.musicOpPassword !== 'string') state.cfg.musicOpPassword = '';
+  state.cfg.musicOpPassword = state.cfg.musicOpPassword.slice(0, 32);
+}
+
 let saveCfgTimer = null;
 function loadConfig() {
   try {
-    if (!fs.existsSync(CONFIG_PATH)) return;
-    const data = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
-    Object.keys(data).forEach(k => {
-      if (SENSITIVE_FIELDS.includes(k)) return; // 跳过敏感字段
-      if (k in state.cfg) state.cfg[k] = data[k];
-    });
-    if (process.env.DM_DEBUG) log('配置已从 config.json 加载');
+    // ★v5.6 B4★ 这里原来是 `if (!fs.existsSync(CONFIG_PATH)) return;` —— 直接 return 会绕过
+    // 下面那次 sanitizeConfig()。虽然"没有配置文件"时 state.cfg 是默认值、本来就合法，
+    // 但默认值以后一改（或者别处在 loadConfig 前动过 state.cfg）就会漏清洗，属于埋雷，改成 if 包裹。
+    if (fs.existsSync(CONFIG_PATH)) {
+      const data = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+      Object.keys(data).forEach(k => {
+        if (SENSITIVE_FIELDS.includes(k)) return; // 跳过敏感字段
+        if (k in state.cfg) state.cfg[k] = data[k];
+      });
+      if (process.env.DM_DEBUG) log('配置已从 config.json 加载');
+    }
   } catch (e) {
     log('config.json 加载失败:', e.message);
   }
-  sanitizeVoiceConfig(); // 音色兜底：config.json 可能残留已删除/不存在的音色（如旧"晓辰/晓梦"），拉回合法值
+  // ★v5.6 防崩溃 B4★ 从 config.json 加载完必须过一遍数值清洗。
+  // 以前这里只校音色，数值（queueCapacity 等）的兜底**只写在收 WS config 的分支里**，
+  // 于是启动读到的脏配置直接生效。queueCapacity=0 就会让 pumpSynth 在空数组上空转死循环。
+  // sanitizeConfig() 内部已含 sanitizeVoiceConfig()，不用再单独调一次。
+  sanitizeConfig();
 }
 // 音色兜底（单一数据源 voices.json）：全局 voice 必须是合法音色，非法恢复首个（晓晓）；
 // 分事件音色必须是 ''(跟随默认) 或合法音色，非法拉回 ''。防历史假音色（晓辰/晓梦）残留导致合成失败落 SAPI。
@@ -432,9 +552,18 @@ function logEnvironment() {
   log('node_modules/ws:', probe(path.join(__dirname, 'node_modules', 'ws')));
   try {
     const c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-    const safe = { ...c };
-    if (safe.cookie) safe.cookie = '(已设置 ' + String(safe.cookie).length + ' 字符)';
-    if (Array.isArray(safe.blockWords)) safe.blockWords = safe.blockWords.length + ' 条';
+    // ★v5.6 安全 A5★ 原来只遮 cookie/blockWords：旧版本配置里可能残留 azureKey/musicOpPassword/roomId
+    // 这些 SENSITIVE_FIELDS 字段，照样会被打出来进日志。统一按 SENSITIVE_FIELDS 脱敏。
+    const safe = {};
+    for (const k of Object.keys(c)) {
+      if (SENSITIVE_FIELDS.includes(k)) {
+        const v = c[k];
+        safe[k] = Array.isArray(v) ? (v.length + ' 条')
+          : (v ? '(已设置 ' + String(v).length + ' 字符)' : v);
+      } else {
+        safe[k] = c[k];
+      }
+    }
     log('配置摘要:', JSON.stringify(safe));
   } catch (e) { log('配置读取失败:', e.message); }
   log('═══════════════════════');
@@ -507,6 +636,14 @@ function initPlayer() {
   // 两个 chunk 各自 toString('utf8') 就会各吐一个 `�`(U+FFFD)，中文设备名/日志随机变乱码。
   // 而且这种 bug 只在数据量大、chunk 多的时候偶发，小样本测不出来（v3.9 漏的就是这层）。
   // setEncoding 会把凑不齐的尾部字节留在解码器内部，等下一块到了拼完整再吐出。
+  // ★★v5.6 防崩溃 B1：stdin 必须挂 error 监听，把 EPIPE 吞掉★★
+  // 下面 1118 行的 playSpeakFile() 只 try/catch 了 write() 的同步异常；
+  // 子进程退出后管道破裂，EPIPE 是**异步** 'error' 事件 → 无 listener 直接 uncaughtException。
+  // 触发场景：播放器崩了/被杀，恰好来一条朗读或 __PURGE__（点歌起播时会发）→ 整个服务进程没。
+  // 只吞错记日志，恢复交给下面的 exit 处理器（它已经会 5 秒重启 initPlayer）。
+  player.stdin.on('error', e => {
+    log('播放进程 stdin 出错（管道已断，等自动重启）:', e.message);
+  });
   player.stdout.setEncoding('utf8');
   player.stderr.setEncoding('utf8');
   // 同样逐行：多条 DONE 合并到达时（"DONE\nDONE"），原来的 s === 'DONE' 判定会失败 → speakEnd 漏发
@@ -572,7 +709,18 @@ function scanMusicDir(why) {
   } catch (e) {
     log('[music] 创建歌库目录失败:', e.message);
   }
-  const r = musicService.importFolder(MUSIC_DIR);
+  // ★v5.6 防崩溃 B2★ 再兜一层异常边界。
+  // importFolder 内部已用 statQuiet 消掉了 statSync 的 TOCTOU，但 path.resolve/parseName 等
+  // 仍可能因畸形路径抛；而这个函数会被面板「重新扫描」按钮和启动流程直接调用，
+  // 抛出去就是 uncaughtException 崩整个进程（念弹幕一起停）。
+  // 失败就返回 ok:false 让面板显示原因，比崩掉强。
+  let r;
+  try {
+    r = musicService.importFolder(MUSIC_DIR);
+  } catch (e) {
+    log('[music] 扫描歌库失败:', e.message);
+    return { ok: false, reason: '扫描失败: ' + e.message, added: 0, skipped: 0, total: musicService.list().length, dir: MUSIC_DIR };
+  }
   const total = musicService.list().length;
   log('[music] ' + why + '扫描歌库: 新增', r.added, '跳过', r.skipped, '共', total, '首');
   return Object.assign({}, r, { total, dir: MUSIC_DIR });
@@ -875,6 +1023,9 @@ async function dmOnlineFallback(kw, ev, admin) {
   dmFallbackBusy = true;
   dmFallbackInflight++;
   const token = { cancelled: false };     // 超时后置 true，杜绝"放弃之后又偷偷入队"
+  // ★v5.6 C2★ 记住本次在线点歌属于哪个会话。stopAll()/disconnectRoom() 会把
+  // state.sessionId +1，下载完成时比对一次就知道这次点歌是不是已经作废了。
+  const sid = state.sessionId;
   const t0 = Date.now();
   const tries = Math.max(1, Number(state.cfg.musicOnlineMaxTries) || 5);
   // ★v5.4★ 洛雪暂存后 B 站就是唯一源，取流失败等于这歌点不了 → **至少试 5 条**。
@@ -940,6 +1091,15 @@ async function dmOnlineFallback(kw, ev, admin) {
         }
         if (!res.ok) return { ok: false, reason: res.reason || '网上也没找到' };
         if (token.cancelled) return { ok: false, reason: '找歌超时，已放弃' };
+        // ★★v5.6 C2：断开/关页面之后不许再入队★★
+        // Promise.race 只放弃「等待」，并不会取消底层的下载任务。观众点了歌、主播正好
+        // 断开连接或叉掉页面，几秒后下载完成照样会走到下面那句 enqueueByTrack ——
+        // 表现就是「已经断开了，音乐自己响起来」，而且面板上连提示都没有。
+        // sessionId 在 stopAll()/disconnectRoom() 里 +1，这里比对一次就能把在飞的结果丢掉。
+        if (state.browserGone || sid !== state.sessionId) {
+          log('[music] 已断开/换房间，丢弃在飞的在线点歌结果:', kw);
+          return { ok: false, reason: '已经断开了，这次点歌取消' };
+        }
 
         const meta = res.meta || {};
         const track = {
@@ -1138,7 +1298,11 @@ function pushSpeech(text, kind, uname) {
   // 打赏插队（可开关）：礼物/SC/大航海 = 高优先级，插到普通弹幕/进场前面（付费互动不被刷屏淹没；不打断正在合成的）
   const priority = state.cfg.priorityGift && (kind === 'gift' || kind === 'sc' || kind === 'guard') ? 1 : 0;
   // 队列容量上限：满了优先挤掉"最旧的普通项"（高优先级尽量保住；队列全是高优时才挤最旧的高优）
-  while (state.synthQueue.length >= state.cfg.queueCapacity) {
+  // ★v5.6 防崩溃 B4★ 必须带 length > 0 这道保险。
+  // queueCapacity 万一是 0（脏配置 / 上游漏清洗），`while (0 >= 0)` 恒真，而 splice 在空数组上
+  // 什么都删不掉 → 死循环 → 第一条弹幕就把进程冻死在 CPU 100%。
+  // sanitizeConfig() 已经把容量拉回 ≥1，但这里不能依赖"上游一定干净"，两处都堵。
+  while (state.synthQueue.length > 0 && state.synthQueue.length >= state.cfg.queueCapacity) {
     const lowIdx = state.synthQueue.findIndex(q => !q.priority);
     state.synthQueue.splice(lowIdx >= 0 ? lowIdx : 0, 1);
   }
@@ -1610,7 +1774,43 @@ function handleEvent(ev) {
 }
 
 // ---------------- 连接/断开 ----------------
+/**
+ * ★v5.6 C3★ Cookie 身份指纹：只取决定「以谁的身份连」的两个字段。
+ *
+ * 为什么需要它：复用连接的判断原来只看「房间号相同 + 连接还活着」，而那段代码在
+ * Cookie 处理**之前**。于是游客态连着的时候扫码登录成功 → 前端带新 Cookie 再连同房间
+ * → 直接命中「复用」分支 → state.lastCookie / B站音源 Cookie / WS 认证包全都不更新，
+ * 表现是「看着登录成功了，其实还是游客」（弹幕还是 X*** 匿名，无损档也解不开）。
+ *
+ * 规范化后再比：SESSDATA / DedeUserID 的顺序、前后空格、多余分号都不会造成误判。
+ * 只返回内部用的指纹，**绝不进日志**（SESSDATA 是登录凭证）。
+ */
+function cookieFingerprint(cookie) {
+  const s = String(cookie || '');
+  if (!s.trim()) return 'guest';
+  const pick = (k) => {
+    const m = s.match(new RegExp('(?:^|[;,]\\s*)' + k + '=([^;,]*)'));
+    return m ? m[1].trim() : '';
+  };
+  const uid = pick('DedeUserID');
+  const sess = pick('SESSDATA');
+  if (!uid && !sess) return 'guest';
+  return uid + '|' + sess;
+}
+
 async function connectRoom(roomId, cookie) {
+  // ★★v5.6 C4：接入代次（generation）避免并发重入互踩★★
+  // connectRoom 里有多个 await 挂起点（ensureBuvid / startHistoryPoll / refreshRoomStats）。
+  // 两次调用并发时（扫码后自动 connect 撞上手动点连接、快速连点换房、断线自动重连撞手动）：
+  //   · 第二次进来时 state.danmaku 还是第一次刚赋的值 → 复用判断算错
+  //   · 第一次 await 回来后继续往下走，把第二次建的连接**覆盖**掉 →
+  //     那个连接没有引用可 close，**旧房间的弹幕继续经 handleEvent 被念出来**
+  //   · historyTimer / roomStatsTimer 也各泄漏一份
+  // 不采用「互斥锁直接拒绝第二次」：并发时第二次往往是**合法的新意图**（扫码后的自动连接），
+  // 该让最新的那次赢，旧的自己收摊。
+  const mySeq = ++state.connectSeq;
+  const stale = () => mySeq !== state.connectSeq;
+
   // 已有同房间连接时直接复用（防止前端自动重连杀掉保留中的 B站连接）
   // 【必须同时确认连接还活着】历史 bug：原来只看"房间号相同"就复用，于是 Cookie 失效(1006)
   // 之后连接已经死了、但 state.danmaku 对象还留着 → 前端每次重连都命中"复用"分支，
@@ -1619,11 +1819,21 @@ async function connectRoom(roomId, cookie) {
   // running=false（cookie_invalid / 已 close）则必须真正重建连接。
   const connAlive = state.danmaku && state.danmaku.inputRoomId === roomId
     && (state.danmaku.running === true || state.danmaku.connected === true);
-  if (connAlive) {
-    log('已有同房间连接，复用不重建');
+  // ★v5.6 C3★ 复用还必须确认「登录态没变」（见 cookieFingerprint 注释）。
+  // 游客↔登录、或换了账号，都必须重建连接，否则扫码白扫。
+  const wantFP = cookieFingerprint(cookie);
+  const haveFP = cookieFingerprint(state.lastCookie);
+  const identityChanged = wantFP !== haveFP;
+  if (connAlive && !identityChanged) {
+    log('已有同房间连接且登录态未变，复用不重建');
     await startHistoryPoll(roomId);
+    if (stale()) { log('[来源] connectRoom 已被更新的调用取代（复用分支），放弃'); return; }
     sendClient({ type: 'status', state: 'connected', msg: '已连接(B站连接复用)' });
     return;
+  }
+  if (connAlive && identityChanged) {
+    log('[来源] 登录态已变化（' + (haveFP === 'guest' ? '游客' : '已登录')
+      + ' → ' + (wantFP === 'guest' ? '游客' : '已登录') + '），必须重建弹幕连接而不是复用');
   }
   // 先校验房间号再动旧连接（原来先关旧连接后校验——清空房间号点连接会误杀现有连接）
   if (!roomId) { sendClient({ type: 'error', msg: '请输入房间号' }); return; }
@@ -1640,6 +1850,9 @@ async function connectRoom(roomId, cookie) {
   let fullCookie = cookie || '';
   if (fullCookie) {
     const buvid = await ensureBuvid();
+    // ★v5.6 C4★ await 回来先确认自己没被取代：ensureBuvid 是网络请求，
+    // 耗时不确定，这期间完全可能有第二次 connectRoom 进来。
+    if (stale()) { log('[来源] connectRoom 已被更新的调用取代（buvid 阶段），放弃本次'); return; }
     if (buvid && !fullCookie.includes('buvid3=')) fullCookie = fullCookie + '; ' + buvid;
     // 打印 Cookie 字段名（不泄露值）用于排障
     const names = fullCookie.split(';').map(p => p.split('=')[0].trim()).filter(Boolean);
@@ -1666,7 +1879,7 @@ async function connectRoom(roomId, cookie) {
         : '[online] B站音源回到游客态（最高 192K AAC）');
     }
   }
-  state.danmaku = new BiliDanmaku({
+  const inst = new BiliDanmaku({
     roomId,
     cookie: fullCookie,
     onLog: (m) => log('[bili]', m),
@@ -1680,11 +1893,28 @@ async function connectRoom(roomId, cookie) {
       sendClient({ type: 'error', msg: e.message });
     },
   });
-  state.danmaku.connect();
+  state.danmaku = inst;
+  inst.connect();
   // 启动 gethistory 补漏轮询（WebSocket 收不全时靠它补全弹幕）
   await startHistoryPoll(roomId);
+  // ★v5.6 C4★ 建连后收摊检查。为什么只关连接、不动 historyTimer：
+  // historyTimer 是全局单例，被更新的那次调用会自己重置它；在这里 stopHistoryPoll()
+  // 反而会把最新那次刚建好的轮询杀掉。
+  if (stale()) {
+    log('[来源] connectRoom 已被更新的调用取代（建连后），关闭本次连接并退出');
+    try { inst.close(); } catch (e) { /* 忽略 */ }
+    if (state.danmaku === inst) state.danmaku = null;
+    return;
+  }
   // 拉取并定时刷新直播间元数据（在线/看过/赞）
   await refreshRoomStats(fullCookie, roomId);
+  if (stale()) {
+    log('[来源] connectRoom 已被更新的调用取代（元数据阶段），关闭本次连接并退出');
+    try { inst.close(); } catch (e) { /* 忽略 */ }
+    if (state.danmaku === inst) state.danmaku = null;
+    // 同样不动 roomStatsTimer：最新那次会自己重设，这里清会误杀它
+    return;
+  }
   state.roomStatsTimer = setInterval(() => refreshRoomStats(fullCookie, roomId), 30000);
   // 健康度推送：连接建立时清零统计，之后每 5 秒推一次
   // 面板据此显示「已监听 X 分钟 · 收到 N 条弹幕 · 最后一条多久前」，
@@ -1858,8 +2088,47 @@ function stopHistoryPoll() {
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const FONTS_DIR = path.join(PUBLIC_DIR, 'fonts'); // 用户自定义弹幕字体（.ttf/.otf）存放目录
 try { fs.mkdirSync(FONTS_DIR, { recursive: true }); } catch (e) { /* 忽略 */ }
+
+// ★v5.6 安全 A4/A6★ HTTP 敏感接口统一口令门槛：本机放行，远端要求请求头 `X-Panel-Key`
+// （与 WS 同一份口令）。P2-3 起**不再接受 URL 里的 `?pwd=`** —— 那条会让口令留在浏览器历史。
+// 为什么有必要：server.listen 监听 0.0.0.0，同一 WiFi 任何设备都能 POST 上传字体（撑磁盘）、
+// 开关透明窗（弹窗骚扰）、导出诊断日志（读完整弹幕历史+环境信息）。WS 写操作有 PANEL_OP_TYPES
+// 门槛，HTTP 这些却裸奔 —— 同一个漏洞在两条通道上。没设口令时远端一律拒绝（安全默认）。
+function httpOpAllowed(req) {
+  const ip = (req.socket && req.socket.remoteAddress) || '';
+  if (isLocalAddress(ip)) return true;
+  const pwd = String(state.cfg.musicOpPassword || '');
+  if (!pwd) return false;
+  // ★口令改走自定义请求头，不再走 URL query（P2-3）★
+  // 原来用 `?pwd=xxx`：口令会实实在在留在浏览器历史、书签、Referer 和代理日志里，
+  // 随便谁瞄一眼地址栏或下拉历史就看见了。改成请求头 `X-Panel-Key` 后，
+  // 这些地方全都看不到它，只有服务端能读到。
+  // ★必须 decodeURIComponent（中文口令的命门）★ HTTP 头的值只能是 ASCII/Latin-1，
+  // 前端直接把中文口令塞进来会被 fetch 当场拒绝（TypeError: Invalid character in
+  // header content），等于用户设了中文口令之后所有远端操作全废。所以前端统一
+  // encodeURIComponent 后再放，这里解回来比对。ASCII 口令编码前后一模一样，天然兼容。
+  const raw = String((req.headers && req.headers['x-panel-key']) || '');
+  if (!raw) return false;
+  let got = raw;
+  try { got = decodeURIComponent(raw); } catch (e) { got = raw; }   // 非法转义就按原样比，不静默放行
+  return got === pwd;
+}
+function httpDenied(res) {
+  res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ ok: false, denied: true, msg: '远端操作需要正确口令' }));
+}
+
 const server = http.createServer(async (req, res) => {
-  let urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  // ★v5.6 安全 A1★ decodeURIComponent 必须包异常边界：GET /% 这类非法转义序列抛 URIError，
+  // async 回调 reject → Node 默认 unhandledRejection=throw → 一条裸 TCP 请求就能打挂整个进程。
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  } catch (e) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+    return;
+  }
 
   // 音色表（单一数据源 voices.json / voices.azure.json，经对应 lib 加载）
   // 前端启动/切换引擎时拉取：?engine=azure 返回 Azure 表（48+，含四川/河南/山东/广西/东北/吴语/粤语），
@@ -1893,7 +2162,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 上传自定义字体：前端 FileReader 读 base64 后 POST {name:'xxx.ttf', data:'base64...'}，写入 public/fonts/
+  // ★v5.6 安全 A6★ 写盘接口加口令门槛：不拦的话局域网可反复上传撑爆磁盘
   if (urlPath === '/api/upload-font' && req.method === 'POST') {
+    if (!httpOpAllowed(req)) return httpDenied(res);
     const chunks = [];
     let size = 0;
     let responded = false;
@@ -1977,6 +2248,11 @@ const server = http.createServer(async (req, res) => {
 
   // 一键健康体检：逐项检测运行环境，返回 JSON（前端渲染成清单 + 修复建议）——分享给朋友后"没声音"可自助排查
   if (urlPath === '/api/selfcheck') {
+    // ★安全 P0-3★ 体检报告里塞着 Python 解释器路径、音频设备名、可用语音列表、端口等
+    // 环境信息 —— 原来完全裸奔，同一 WiFi 谁都能拉一份，白拿到系统路径和配置情报
+    // （不直接给控制权，但给后续攻击摸清了地形）。与 /api/diagnose 保持同一口径：
+    // 本机放行，远端必须带 `X-Panel-Key` 请求头（口令不走 URL）。本机跑自检**完全不受影响**。
+    if (!httpOpAllowed(req)) return httpDenied(res);
     const items = [];
     const add = (name, status, detail, advice) => items.push({ name, status, detail, advice: advice || '' });
     // 跑一段 PowerShell 取输出（8 秒熔断，失败不阻塞整体体检）
@@ -2106,6 +2382,8 @@ const server = http.createServer(async (req, res) => {
   }
   // 打开透明弹幕窗（Electron 壳）：spawn electron.exe 加载 overlay 目录；main.js 有单实例锁，重复点击只会聚焦已有窗口
   if (urlPath === '/api/open-overlay') {
+    // ★v5.6 安全 A6★ 启动 Electron 透明窗是"任意进程弹窗"级操作，加口令门槛
+    if (!httpOpAllowed(req)) return httpDenied(res);
     try {
       const electronExe = path.join(__dirname, 'runtime', 'electron', 'electron.exe');
       const overlayDir = path.join(__dirname, 'overlay');
@@ -2136,6 +2414,8 @@ const server = http.createServer(async (req, res) => {
   }
   // 关闭透明弹幕窗：写标志文件 save/overlay-close.flag，overlay/main.js 轮询到即退出（不直接杀进程，走干净退出）
   if (urlPath === '/api/close-overlay') {
+    // ★v5.6 安全 A6★ 同上，写标志文件也算敏感操作
+    if (!httpOpAllowed(req)) return httpDenied(res);
     try {
       fs.writeFileSync(path.join(SAVE_DIR, 'overlay-close.flag'), 'close');
       log('已发送关闭透明弹幕窗指令');
@@ -2148,7 +2428,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   // 导出诊断日志：朋友电脑出问题 → 前端点「导出日志」→ 下载 txt 发回 → 据此定位
+  // ★v5.6 安全 A4★ 加口令门槛：里面有完整弹幕历史+环境信息，不做门槛局域网随便拉
   if (urlPath === '/api/diagnose') {
+    if (!httpOpAllowed(req)) return httpDenied(res);
     try {
       const parts = [];
       parts.push('B站语音弹幕姬 诊断日志');
@@ -2189,6 +2471,16 @@ const server = http.createServer(async (req, res) => {
   }
   // 扫码登录接口
   if (urlPath === '/api/qrcode') {
+    // ★安全 P0-1★ 只允许本机生成登录二维码。
+    // 原来这个入口完全裸奔：局域网里任何人访问 /api/qrcode 都能拿到一个 key，
+    // 然后轮询 /api/qrcode/poll —— 只要主播误扫了别人生成的二维码，
+    // 攻击者就能直接拿到主播的登录 Cookie（账号被盗，不需要任何口令）。
+    // /api/debug/getcookie 早就有这道闸，这里当时漏了，两个入口必须一起堵。
+    if (!isLocalAddress((req.socket && req.socket.remoteAddress) || '')) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '仅本机可生成登录二维码' }));
+      return;
+    }
     try {
       const { url, key } = await biliQrcodeGenerate();
       const image = await QRCode.toDataURL(url, { width: 260, margin: 1 });
@@ -2201,6 +2493,14 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (urlPath === '/api/qrcode/poll') {
+    // ★安全 P0-1★ 轮询同样只允许本机。
+    // 只堵生成、不堵轮询等于没堵：key 一旦泄露（或被别人用局域网抓到），
+    // 远端照样能轮询出扫码结果并拿走 Cookie。
+    if (!isLocalAddress((req.socket && req.socket.remoteAddress) || '')) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '仅本机可轮询登录状态' }));
+      return;
+    }
     const key = new URL(req.url, 'http://localhost').searchParams.get('key');
     if (!key) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: '缺 key' })); return; }
     try {
@@ -2215,6 +2515,13 @@ const server = http.createServer(async (req, res) => {
   }
   // 取暂存 Cookie（本机排障用，仅 DM_DEBUG 模式开启——防 Cookie 泄露到局域网/公网）
   if (process.env.DM_DEBUG && urlPath === '/api/debug/getcookie') {
+    // ★v5.6 安全 A4★ DM_DEBUG 只挡"没开调试"，不挡局域网：同一 WiFi 照样能拿走 Cookie。
+    // 再加一道：只允许本机回环（这是排障接口，本来就该只给自己看）。
+    if (!isLocalAddress((req.socket && req.socket.remoteAddress) || '')) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '仅本机可用（Cookie 是登录凭证，不对外）' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ cookie: state.lastCookie || '' }));
     return;
@@ -2340,12 +2647,45 @@ const server = http.createServer(async (req, res) => {
       '.svg': 'image/svg+xml', '.json': 'application/json',
       '.ttf': 'font/ttf', '.otf': 'font/otf',
     };
-    res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream' });
+    // ★缓存策略（根治"改了页面必须强刷"）★
+    // index.html 里内嵌了全部 CSS/JS，一旦被浏览器缓存，用户升级到新版本后打开的
+    // **还是旧页面** —— 而且浏览器连服务端都不问，换目录、重解压新版本都不管用，
+    // 只能靠人手动 Ctrl+F5。这就是历史上反复提醒强刷的根源。
+    // 给 .html 加 no-cache 后，浏览器每次打开都会先回源确认，有新版立刻拿到：
+    // 分享出去的用户双击 bat 就是新面板，不需要任何人手动强刷。
+    // 其余静态资源（js/css/字体/图标）照旧允许缓存，省掉重复下载。
+    const ext = path.extname(file).toLowerCase();
+    const headers = { 'Content-Type': mime[ext] || 'application/octet-stream' };
+    if (ext === '.html') headers['Cache-Control'] = 'no-cache, must-revalidate';
+    res.writeHead(200, headers);
     res.end(data);
   });
 });
 
 // ---------------- WebSocket（浏览器控制面板） ----------------
+// ★v5.6 安全 A3★ Origin 白名单：主播浏览恶意网页时，该网页 JS 会尝试连 ws://127.0.0.1:PORT，
+// 对服务端这是"本机连接"，借"本机免口令"就能改配置/控制音乐（跨站 WebSocket 劫持）。
+// 校验：Origin 的主机必须是 localhost/127.0.0.1/本机网卡 IP，且端口等于本服务实际端口。
+// 非浏览器客户端（node ws / curl / 测试脚本）不发 Origin，放行。
+function originAllowed(origin) {
+  if (!origin) return true;
+  let u;
+  try { u = new URL(origin); } catch (e) { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+  if (String(port) !== String(actualPort)) return false; // 必须匹配本服务实际端口
+  const host = u.hostname;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') return true;
+  // 面板从局域网设备打开时（http://192.168.x.x:PORT），Origin 主机就是本机网卡 IP
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const ni of (nets[name] || [])) {
+      if (String(ni.address) === host) return true;
+    }
+  }
+  return false;
+}
+
 const wss = new WebSocket.Server({ server });
 // 端口自动换口配套：EADDRINUSE 时 ws 库会把 http server 的 error 转发到 wss 上，
 // 无人处理会当场崩进程（"Unhandled 'error' event on WebSocketServer instance"）。
@@ -2354,8 +2694,14 @@ wss.on('error', () => { /* 转发错误兜底，见上注释 */ });
 // 【叉掉页面=彻底关闭】浏览器全部断开后 7 秒内无新连接（刷新/重开页面会重连并取消）→ 杀播放器 + 服务退出（释放 3000 端口）
 let shutdownTimer = null;
 
-wss.on('connection', (ws) => {
-  state.client = ws;
+wss.on('connection', (ws, req) => {
+  // Origin 白名单（防跨站 WS 劫持，见 originAllowed 注释）
+  const origin = (req && req.headers && req.headers.origin) || '';
+  if (!originAllowed(origin)) {
+    log('[安全] 拒绝来源可疑的 WS 连接: Origin=' + origin);
+    try { ws.close(4003, 'origin not allowed'); } catch (e) { /* 忽略 */ }
+    return;
+  }
   state.browserGone = false; // 页面回来了 → 恢复播报
   // 有页面重连 → 取消"叉掉页面自动关闭"倒计时（刷新/重开页面时 7 秒内必连上）
   if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = null; log('页面重连，取消自动关闭'); }
@@ -2369,7 +2715,9 @@ wss.on('connection', (ws) => {
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
-    // ★面板操作口令★：点歌机的写操作，非本机访问必须带对口令才放行
+    // ★面板操作口令★：点歌机的写操作，非本机访问必须带对口令才放行。
+    // panelOpAllowed 是 1085 行的包装函数（内部正确地传 state.cfg.musicOpPassword 给 lib 判定），
+    // v5.6 只是在 PANEL_OP_TYPES 里补了 connect/disconnect/test 三条（之前漏了，见 lib/panel-auth.js）。
     if (PANEL_OP_TYPES.has(msg.type) && !panelOpAllowed(ws, msg)) {
       const local = wsIsLocal(ws);
       const hasPwd = !!String(state.cfg.musicOpPassword || '');
@@ -2421,95 +2769,8 @@ wss.on('connection', (ws) => {
             log('[TTS] Azure Key/区域已更新，熔断状态复位');
           }
         }
-        // 防刷屏窗口兜底：非法值恢复默认 0（不防刷屏）
-        const dw = state.cfg.dedupWindowMs;
-        if (typeof dw !== 'number' || isNaN(dw) || dw < 0 || dw > 999000) state.cfg.dedupWindowMs = 0;
-        // 音量兜底：非法值恢复 50
-        const v = state.cfg.volume;
-        if (typeof v !== 'number' || isNaN(v) || v < 0 || v > 100) state.cfg.volume = 50;
-        // 屏蔽词兜底：非数组恢复 []（空列表=不屏蔽）
-        if (!Array.isArray(state.cfg.blockWords)) state.cfg.blockWords = [];
-        // 尾词兜底：非字符串/超长恢复 '喵'
-        if (typeof state.cfg.tailWord !== 'string' || state.cfg.tailWord.length > 10) state.cfg.tailWord = '喵';
-        // 弹幕小窗模式兜底：非 list/fly 恢复 list
-        if (state.cfg.danmakuMode !== 'list' && state.cfg.danmakuMode !== 'fly') state.cfg.danmakuMode = 'list';
-        // 弹幕小窗外观兜底
-        const dfs = state.cfg.danmakuFontSize;
-        if (typeof dfs !== 'number' || isNaN(dfs) || dfs < 12 || dfs > 96) state.cfg.danmakuFontSize = 32;
-        if (typeof state.cfg.danmakuColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(state.cfg.danmakuColor)) state.cfg.danmakuColor = '#ffffff';
-        if (typeof state.cfg.danmakuRandomColor !== 'boolean') state.cfg.danmakuRandomColor = false;
-        if (typeof state.cfg.danmakuFont !== 'string' || !state.cfg.danmakuFont.trim()) state.cfg.danmakuFont = 'Microsoft YaHei';
-        // 队列容量兜底：1-999 整数；非法恢复 5
-        const qc = state.cfg.queueCapacity;
-        if (typeof qc !== 'number' || isNaN(qc) || qc < 1 || qc > 999) state.cfg.queueCapacity = 5;
-        // 最长字数兜底：1-30 整数；非法恢复 30（与前端默认一致）
-        const mtl = state.cfg.maxTextLength;
-        if (typeof mtl !== 'number' || isNaN(mtl) || mtl < 1 || mtl > 30) state.cfg.maxTextLength = 30;
-        // 进场昵称长度兜底：1-20 整数；非法恢复 20
-        const enm = state.cfg.enterNameMax;
-        if (typeof enm !== 'number' || isNaN(enm) || enm < 1 || enm > 20) state.cfg.enterNameMax = 20;
-        // 过滤规则开关兜底：非布尔恢复默认（空弹幕 on / 表情 off / 仅关注 on）
-        if (typeof state.cfg.filterEmptyDanmaku !== 'boolean') state.cfg.filterEmptyDanmaku = true;
-        if (typeof state.cfg.filterEmojiDanmaku !== 'boolean') state.cfg.filterEmojiDanmaku = false;
-        if (typeof state.cfg.readFollowOnly !== 'boolean') state.cfg.readFollowOnly = false;
-        if (typeof state.cfg.readFollowing !== 'boolean') state.cfg.readFollowing = false;
-        if (typeof state.cfg.priorityGift !== 'boolean') state.cfg.priorityGift = true; // 打赏插队默认开
-        // Azure 额度分级兜底：非布尔恢复 false（默认全部走 Azure）
-        if (typeof state.cfg.azureHighValueOnly !== 'boolean') state.cfg.azureHighValueOnly = false;
-        // Azure 区域兜底：非字符串/空 → eastasia（填错区域会导致全部 403）
-        if (typeof state.cfg.azureRegion !== 'string' || !state.cfg.azureRegion.trim()) state.cfg.azureRegion = 'eastasia';
-        // Azure 限流兜底：1-200 整数
-        const arl = Number(state.cfg.azureRateLimit);
-        if (!Number.isFinite(arl) || arl < 1 || arl > 200) state.cfg.azureRateLimit = 20;
-        // 音色兜底（全局 + 分事件统一）：非法/不存在的音色名拉回合法值，防历史假音色残留导致合成失败落 SAPI
-        sanitizeVoiceConfig();
-        // ---- 点歌机配置兜底（非法值一律拉回默认，防前端传脏数据把队列规则搞乱）----
-        // 注意：oldMusicEnabled / oldMusicVolume 已在 Object.assign 之前取好（见上面 case 'config' 开头）
-        if (typeof state.cfg.musicEnabled !== 'boolean') state.cfg.musicEnabled = false;
-        const mv = Number(state.cfg.musicVolume);
-        state.cfg.musicVolume = (Number.isFinite(mv) && mv >= 0 && mv <= 100) ? Math.round(mv) : 80;
-        // 【已弃用 v5.0】闪避等级固定 4%，这里只做存档归一化，运行时不再读它
-        const mdl = Number(state.cfg.musicDuckLevel);
-        state.cfg.musicDuckLevel = (Number.isFinite(mdl) && mdl >= 0 && mdl <= 100) ? Math.round(mdl) : 4;
-        const muc = Number(state.cfg.musicUserCooldown);
-        state.cfg.musicUserCooldown = (Number.isFinite(muc) && muc >= 0 && muc <= 3600) ? Math.round(muc) : 120;
-        const mum = Number(state.cfg.musicUserMax);
-        // 每人上限 1-10（少爷 2026-11-13 定：每人最多 10 首）
-        state.cfg.musicUserMax = (Number.isFinite(mum) && mum >= 1 && mum <= 10) ? Math.round(mum) : 1;
-        const mqm = Number(state.cfg.musicQueueMax);
-        // 总池子上限 20 首
-        state.cfg.musicQueueMax = (Number.isFinite(mqm) && mqm >= 1 && mqm <= 20) ? Math.round(mqm) : 20;
-        const mtc = Number(state.cfg.musicTrackCooldown);
-        state.cfg.musicTrackCooldown = (Number.isFinite(mtc) && mtc >= 0 && mtc <= 1440) ? Math.round(mtc) : 0;
-        if (!Array.isArray(state.cfg.musicBlockTitles)) state.cfg.musicBlockTitles = [];
-        if (!Array.isArray(state.cfg.musicBlockArtists)) state.cfg.musicBlockArtists = [];
-        // v5.0：旧总开关 → 两个细分开关。老配置里如果 musicReadDanmaku=false（他关过播报），
-        // 两个新开关继承为 false，别让升级后突然开始念；之后只认新字段。
-        if (typeof state.cfg.musicReadDanmaku !== 'boolean') state.cfg.musicReadDanmaku = true;
-        if (typeof state.cfg.musicTtsOk !== 'boolean') state.cfg.musicTtsOk = state.cfg.musicReadDanmaku !== false;
-        if (typeof state.cfg.musicTtsFail !== 'boolean') state.cfg.musicTtsFail = state.cfg.musicReadDanmaku !== false;
-        if (typeof state.cfg.musicAllowSameSong !== 'boolean') state.cfg.musicAllowSameSong = false;
-        // 权限矩阵兜底：字段缺失/类型不对一律回到「只勾房管」（绝不能因为脏数据变成默认放开）
-        ['musicPermSkip', 'musicPermPause', 'musicPermClear', 'musicPermVolume'].forEach(k => {
-          const v = (state.cfg[k] && typeof state.cfg[k] === 'object') ? state.cfg[k] : {};
-          state.cfg[k] = {
-            admin: typeof v.admin === 'boolean' ? v.admin : true,
-            fan: typeof v.fan === 'boolean' ? v.fan : false,
-            guest: typeof v.guest === 'boolean' ? v.guest : false,
-          };
-        });
-        // 点歌权限单独兜底：★默认三个全开★，因为 v4.5 之前点歌对所有人开放，
-        // 跟着上面那套默认（只勾房管）会把观众的嘴一下堵上 —— 那是行为倒退，不是修复。
-        {
-          const pa = (state.cfg.musicPermAdd && typeof state.cfg.musicPermAdd === 'object') ? state.cfg.musicPermAdd : {};
-          state.cfg.musicPermAdd = {
-            admin: typeof pa.admin === 'boolean' ? pa.admin : true,
-            fan: typeof pa.fan === 'boolean' ? pa.fan : true,
-            guest: typeof pa.guest === 'boolean' ? pa.guest : true,
-          };
-        }
-        if (typeof state.cfg.musicOpPassword !== 'string') state.cfg.musicOpPassword = '';
-        state.cfg.musicOpPassword = state.cfg.musicOpPassword.slice(0, 32);
+        // 数值清洗统一走 sanitizeConfig()（v5.6 B4：原来这段就地写死，config.json 加载时却完全没校验）
+        sanitizeConfig();
         // 音量/开关变化 → 同步到音乐进程（只在真变了时发，避免每次存配置都写管道）
         if (musicService) {
           if (state.cfg.musicEnabled !== oldMusicEnabled) {
@@ -2718,6 +2979,9 @@ wss.on('connection', (ws) => {
           bypass: true,   // 面板/主播点歌：豁免冷却与每人上限（跟本地歌库面板点歌同一口径）
         };
         log('[online] 在线点歌:', target ? (target.name + ' / ' + target.singer) : kw2);
+        // ★v5.6 C2★ 面板路径的会话代数。下面那个 async IIFE 是脱离请求生命周期的，
+        // 断开后它照样跑完，所以必须在入队前自己比对一次。
+        const sid = state.sessionId;
         (async () => {
           const quality = state.cfg.musicOnlineQuality || '320k';
           let res = target
@@ -2792,6 +3056,15 @@ wss.on('connection', (ws) => {
             ext: path.extname(res.file),
             online: true,
           };
+          // ★★v5.6 C2：断开/关页面之后不许再入队（面板路径）★★
+          // 弹幕路径已在 dmOnlineFallback 里挡了一道，这里是另一条独立链路：
+          // 主播在面板点了歌，紧接着断开或叉掉页面 —— 上面那个 async IIFE 脱离请求生命周期，
+          // 下载完成照样入队，表现同样是「已经断开了音乐自己响」，而且 safeWsSend 只是发不出去，
+          // 不会有任何报错提示。
+          if (state.browserGone || sid !== state.sessionId) {
+            log('[online] 已断开/换房间，丢弃在飞的面板点歌结果:', track.title || '');
+            return;
+          }
           const er = musicService.enqueueByTrack(track, enqOpts);
           log('[online] ' + (er.ok ? '入队成功' : '入队被拒: ' + er.reason) + '（' + track.title + '）');
           safeWsSend(ws, {
@@ -2853,11 +3126,10 @@ wss.on('connection', (ws) => {
     }
   });
   ws.on('close', () => {
-    if (state.client === ws) {
-      state.client = null;
-      // 关掉的是"当前推送对象"但还有别的标签页 → 让存活标签页接管消息推送（否则那页收不到状态/事件更新）
-      for (const c of wss.clients) { if (c !== ws && c.readyState === WebSocket.OPEN) { state.client = c; break; } }
-    }
+    // ★P2-2 已删死代码★ 原来这里有一段"当前推送对象交接"：
+    //   if (state.client === ws) { state.client = null; for (...) state.client = c; }
+    // 但 state.client 从头到尾没有任何读取点（真正发消息是 sendClient → 遍历 wss.clients），
+    // 所以这段只是在维护一个没人看的变量。真正干活的多标签页保护是下面 otherLive 那段，原样保留。
     // 多标签页保护（真正的）：还有别的标签页连着 → 只记日志，不断 B站连接、不清队列
     // （之前 stopAll 在这个检查之前执行——注释说"多标签页保护"其实只保住了进程不退出，B站连接照样被掐）
     let otherLive = false;
@@ -2912,7 +3184,7 @@ function startListen(port, retriesLeft) {
     console.log('  B站语音弹幕姬 已启动');
     console.log(`  浏览器打开:  http://localhost:${actualPort}`);
     console.log('  关闭服务:   Ctrl+C');
-    console.log('  v5.5 · runtime: node/' + process.version + ' · build: dm-2611-30A');
+    console.log('  v6.1 · runtime: node/' + process.version + ' · build: dm-2612-09B');
     console.log('==============================================');
   });
 }

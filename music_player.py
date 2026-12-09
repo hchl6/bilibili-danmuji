@@ -83,6 +83,31 @@ _play_queue = queue.Queue()
 _stop_evt = threading.Event()     # 当前曲目立即停止（切歌/STOP）
 _pause_evt = threading.Event()    # 暂停中（只送静音、不消费解码流）
 _quit_evt = threading.Event()     # 进程退出
+# ★v5.6 C5★ 每次 PLAY 的代数。worker 用它判断"队里这首是否已经被更新的一次切歌取代"。
+# 踩过的坑：只用共享 _stop_evt 时，连续发 PLAY B、PLAY C 会出现
+#   worker 打断 A → 取出 B → **_stop_evt.clear()** 把 C 的打断意图一起抹掉
+#   → B 完整播完才轮到 C。用户连切两次却必须听完中间那首。
+# 现在：PLAY 时代数 +1，worker 取到比当前代数旧的一律跳过（不播、不发事件）。
+# 为什么跳过时**不发** STOPPED 给 JS：连续切歌时 JS 的 current 早已是最后那首，
+# 被跳过的中间项 JS 根本不在等；乱发事件反而会让 JS 把队列推进多一次。
+_gen_lock = threading.Lock()
+_play_gen = 0
+
+
+def _bump_gen():
+    """推进播放代次并返回新代次；代次比当前旧的队列项一律跳过。
+
+    抽成函数是因为「推进代数」必须发生在 STOP 分支的**最前面**：
+    晚一步（哪怕只是中间插了一条 _log 写盘）worker 就可能已经通过代次检查、
+    把本该作废的残留曲目播出来。而直接在分支里写 with 锁块会把
+    测试 K.21c 的断言窗口撑爆，所以收成一行调用。
+    """
+    global _play_gen
+    with _gen_lock:
+        _play_gen += 1
+        return _play_gen
+
+
 _state_lock = threading.Lock()
 _state = {
     'volume': 1.0,      # 主音量 0..1
@@ -301,11 +326,18 @@ def worker():
     cur_name = ['']
     while not _quit_evt.is_set():
         try:
-            path = _play_queue.get(timeout=0.2)
+            item = _play_queue.get(timeout=0.2)
         except queue.Empty:
             continue
-        if path is None:
+        if item is None:
             break
+        # ★v5.6 C5★ 队列项是 (path, 代数)。比当前代数旧的 = 已被更新的一次切歌取代 → 跳过。
+        path, my_gen = item
+        with _gen_lock:
+            superseded = (my_gen != _play_gen)
+        if superseded:
+            _log('跳过已被新切歌取代的曲目: %s' % os.path.basename(path))
+            continue
         _stop_evt.clear()
         _pause_evt.clear()   # 新曲目一定从"播放中"开始，不继承上一首的暂停态
         result = play_one(path, cur_name)
@@ -362,6 +394,11 @@ def _iter_stdin():
 
 
 def main():
+    # 注：_play_gen 的自增已收进 _bump_gen()（见模块顶部），那个函数里有 global 声明。
+    # 这里**不要**再加 `global _play_gen` + 直接 += **——曾经就是漏了 global，
+    # Python 把 _play_gen 当局部变量 → 一执行到 PLAY 就 UnboundLocalError，
+    # 整个播放进程启动即挂、点歌机彻底没声。这跟 player.py 里 global discard_until
+    # 是同一个坑：模块级变量在任何函数里做 += 都必须先声明 global。
     if not _HAS_MINI:
         _log('miniaudio 不可用: %s' % _MINI_ERR)
         print('FATAL miniaudio', flush=True)
@@ -379,9 +416,11 @@ def main():
         if op == 'PLAY':
             if not arg:
                 continue
-            _stop_evt.set()               # 打断当前曲目
-            _play_queue.put(arg)          # 排队下一首（worker 会在打断后取到）
+            my_gen = _bump_gen()
+            _stop_evt.set()                  # 打断当前曲目
+            _play_queue.put((arg, my_gen))   # 带上代数：更旧的会被 worker 跳过
         elif op == 'STOP':
+            _bump_gen()   # ★v5.6 C5★ 先作废队列残留项，再停当前曲目
             _stop_evt.set()
             _pause_evt.clear()
             # ★v5.0★ 停止后就没有音乐可压了，闪避态必须一起清掉。
