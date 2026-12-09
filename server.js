@@ -3184,7 +3184,7 @@ function startListen(port, retriesLeft) {
     console.log('  B站语音弹幕姬 已启动');
     console.log(`  浏览器打开:  http://localhost:${actualPort}`);
     console.log('  关闭服务:   Ctrl+C');
-    console.log('  v6.1 · runtime: node/' + process.version + ' · build: dm-2612-09B');
+    console.log('  v6.2 · runtime: node/' + process.version + ' · build: dm-2612-09C');
     console.log('==============================================');
   });
 }

@@ -260,7 +260,7 @@
 <!-- ★失败提示容器★ 内容由 toast() 动态塞入，静态页面里保持空 -->
 <div id="toastWrap"></div>
 <header>
-  <h1>🗣️ B站语音弹幕姬<span class="ver" title="v6.1 · 2026-12-09 · 电脑端面板优化 4 项（功能一个没加，改的都是「直播时能不能一眼看到、顺手点到」）：①播放状态条——朗读与音乐原本分在左栏/中栏两处，而且音乐没播放时整块 display:none 消失，看不出「为什么没歌」；现在合并成左栏一条常驻双段横条（🔊朗读 | ♪音乐/队列），内容超长才缓和来回滚。②右栏折叠分组——屏蔽设置/弹幕小窗/点歌机标题可点击折叠，状态记进浏览器，右栏不用再滚半天；折叠规则必须带 !important，否则带内联 display 的行收不干净（真机实测抓到的漏网）。③失败提示 toast——11 个关键失败（口令被拒/点歌失败/未连接/与服务断开/弹幕姬报错/透明窗/扫码/字体上传）从只写日志改为右上角浮动提示，5 秒自动消失、同标题节流防断线刷屏，并把 5 个阻塞式 alert 全替换掉。④测试：折叠 24 项 / toast 21 项 / 面板渲染 49 项全绿。上一版 v6.0 的 17 项安全与播放修复全部保留。">v6.1</span><a class="author" href="https://space.bilibili.com/44780177" target="_blank" rel="noopener" title="作者 B站主页：花吹_花落">by 花吹_花落</a></h1>
+  <h1>🗣️ B站语音弹幕姬<span class="ver" title="v6.2 · 2026-12-09 · 标题行加作者署名（by 花吹_花落，点击跳 B站主页）。这是 v6.1 之后的一处小改动：v6.1 的电脑端面板优化 4 项全部保留 —— ①播放状态条（朗读与音乐合并为常驻双段横条，音乐没播放时不再整块消失）②右栏分组可折叠（屏蔽设置/弹幕小窗/点歌机标题点击收起，状态记在浏览器）③失败提示 toast（11 个关键失败改右上角浮动提示，替换 5 个阻塞式弹窗）④真机实测补的两个 bug；再往前 v6.0 的 17 项安全与播放加固同样保留。">v6.2</span><a class="author" href="https://space.bilibili.com/44780177" target="_blank" rel="noopener" title="作者 B站主页：花吹_花落">by 花吹_花落</a></h1>
   <span id="status" class="status">未连接</span>
 </header>
 
@@ -688,7 +688,7 @@
 <div id="tipbox"></div>
 
 <script>
-if (window.console && console.info) console.info('ui/panel v6.1 · dm-2612-09B');
+if (window.console && console.info) console.info('ui/panel v6.2 · dm-2612-09C');
 // 内嵌兜底音色表：权威数据源是服务端 voices.json（经 /api/voices 下发），此处仅保证接口失败时页面可用
 let VOICES = ['晓晓(女·普通话)', '晓伊(女·活泼)', '云希(男·普通话)', '云健(男·沉稳)', '云扬(男·新闻)'];
 const $ = id => document.getElementById(id);
