@@ -1,6 +1,6 @@
 // ============================================================
 //  弹幕姬 · 透明弹幕窗（Electron 壳）
-//  版本 v6.2 · overlay/main.js（透明窗：拖动/缩放/锁定/悬停解锁）
+//  版本 v6.3 · overlay/main.js（透明窗：拖动/缩放/锁定/悬停解锁）
 //  职责：透明无边框置顶窗口 + 加载 danmaku.html + 拖动/锁定/退出
 //  配置集中：以后加文字大小/颜色/文本类改 CONFIG.danmaku 即可
 // ============================================================
@@ -28,9 +28,12 @@ const CONFIG = {
 };
 
 const ROOT = path.join(__dirname, '..');
+// ★A 档收尾：运行目录可隔离★ 默认仍写 ROOT/save；设 DM_SAVE_DIR（自动化测试）时日志与 port.txt 都落隔离目录，
+// 避免测试把真实 save/overlay.log 越写越大。
+const SAVE_DIR = process.env.DM_SAVE_DIR ? path.resolve(process.env.DM_SAVE_DIR) : path.join(ROOT, 'save');
 
 // ===== 日志（写到 save/overlay.log，方便排查）=====
-const LOGFILE = path.join(ROOT, 'save', 'overlay.log');
+const LOGFILE = path.join(SAVE_DIR, 'overlay.log');
 function log(msg) {
   try { fs.appendFileSync(LOGFILE, '[' + new Date().toISOString() + '] ' + msg + '\n'); } catch (e) {}
 }
@@ -53,7 +56,7 @@ if (!gotLock) {
 
 function readPort() {
   try {
-    const n = parseInt(fs.readFileSync(path.join(ROOT, 'save', 'port.txt'), 'utf8').trim(), 10);
+    const n = parseInt(fs.readFileSync(path.join(SAVE_DIR, 'port.txt'), 'utf8').trim(), 10);
     if (n > 0) { log('readPort = ' + n); return n; }
   } catch (e) { log('readPort 失败: ' + e.message); }
   log('readPort 用默认 ' + CONFIG.defaultPort);

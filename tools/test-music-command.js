@@ -24,7 +24,8 @@ const CMD_JS = fs.readFileSync(path.join(ROOT, 'lib', 'music-command.js'), 'utf8
 const SVC_JS = fs.readFileSync(path.join(ROOT, 'lib', 'music-service.js'), 'utf8');
 const PLAYER_PY = fs.readFileSync(path.join(ROOT, 'music_player.py'), 'utf8');
 // v5.0：权限矩阵的 5 个问号气泡要锁住，别哪天重构表格时被顺手删掉
-const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8')
+  + '\n' + fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');   // P4-1：JS 已外链到 app.js，拼起来等价原来的内嵌页
 
 let PASS = 0, FAIL = 0;
 const fails = [];
@@ -535,7 +536,8 @@ function fillQueue(n) {
   check(/kind === 'fail'\s*\?\s*state\.cfg\.musicTtsFail/.test(SERVER_JS),
     'K.7c musicSay 按 kind 分流到失败/成功开关');
   check(/SENSITIVE_FIELDS = \[[^\]]*'musicOpPassword'/.test(SERVER_JS), 'K.8 面板口令列入不落盘字段');
-  check(SERVER_JS.includes("case 'musicPause'") && SERVER_JS.includes("case 'musicResume'"), 'K.9 WS 暂停/继续接口存在');
+  // P2-1：case 迁移为路由表 wsRoute(...) —— 锚点同步，意图不变（WS 暂停/继续路由已登记）
+  check(SERVER_JS.includes("wsRoute('musicPause'") && SERVER_JS.includes("wsRoute('musicResume'"), 'K.9 WS 暂停/继续接口存在');
   check(SERVER_JS.includes('PANEL_OP_TYPES') && SERVER_JS.includes('panelOpAllowed'), 'K.10 面板操作鉴权存在');
   // 音量口令的接线：getVolume/setVolume 必须传给指令模块，否则指令拿到恒 0 / 改了不生效
   check(SERVER_JS.includes('getVolume: () => state.cfg.musicVolume') && SERVER_JS.includes('setVolume: v => applyMusicVolume(v)'), 'K.11 音量钩子已接线');
@@ -557,7 +559,19 @@ function fillQueue(n) {
   // ★回归锁★ oldMusicVolume / oldMusicEnabled 必须在 Object.assign 之前取。
   // 曾经写在下面点歌机兜底里，那时新值已合并 → 取到的"旧值"就是新值 → diff 永远相等
   // → 面板拖音乐音量/切点歌开关只写 config.json、从不通知播放进程（弹幕口令走别路所以没事）。
-  const idxCfgAssign = SERVER_JS.indexOf('Object.assign(state.cfg, msg.cfg');
+  // ★v6.3（P0-3）锚点有两个写法★ 加 musicDir 时为了"先校验再落地"，
+  // 合并语句从 `Object.assign(state.cfg, msg.cfg || {})` 改成了 `Object.assign(state.cfg, cfgIn)`
+  // —— 不先把 musicDir 从句子里剥出去，非法路径就会在未校验时先进内存。
+  // 改完后这条回归锁当场变红（找不到 `msg.cfg` → 索引 -1）。
+  // **要守的行为一点没变**（旧值必须在合并之前取），所以这里两个锚点都认，取靠前的那个，
+  // 而不是把断言删掉或放松 —— 删了这条锁，v5.0 那个"拖音量不下发"的 bug 就会悄悄回来。
+  const idxCfgAssign = (() => {
+    const a = SERVER_JS.indexOf('Object.assign(state.cfg, msg.cfg');
+    const b = SERVER_JS.indexOf('Object.assign(state.cfg, cfgIn');
+    if (a < 0) return b;
+    if (b < 0) return a;
+    return Math.min(a, b);
+  })();
   const idxOldMv = SERVER_JS.indexOf('const oldMusicVolume = state.cfg.musicVolume');
   check(idxCfgAssign > 0 && idxOldMv > 0 && idxOldMv < idxCfgAssign,
     'K.17 oldMusicVolume 在 Object.assign 之前取（否则面板音量永远不下发）',

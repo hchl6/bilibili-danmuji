@@ -42,21 +42,55 @@ EXCLUDE_FILE_RE = [
     # 而且内容是某一次跑的快照，跟着版本走必然会过期误导收包人。跟日志同类处理。
     re.compile(r'^中文自检报告.*\.txt$', re.I),
     re.compile(r'\.pyc$', re.I),
+    # ★2026-12-13 少爷拍板★ 歌库路径可自定义 + "程序目录内非 save"那条路径拦截已去掉。
+    # 原来的防线是"不让你把歌放在程序目录下"；按少爷的意思去掉了（那是作者打包才操心的事，
+    # 为几乎遇不到的场景限制用户放歌是本末倒置）。但"打包"这件事本身的真实风险还在：
+    # 如果用户把歌放在 .\我的歌、.\Songs 这类**自定义目录名**下，
+    # EXCLUDE_DIRS 里的 'save' / 'music' 都盖不住 → 歌会被卷进分享包（没版权 + 包体爆炸）。
+    # 排除**目录名**不可靠（用户随便起名），所以这里改成按**扩展名**兜底：任何音频文件都不进包。
+    # 谁在意分享包，谁在这里守着 —— 责任归位。
+    # 已核实：程序目录内（save/、node_modules/ 之外）当前没有任何音频文件，不会误伤要打包的资源。
+    re.compile(r'\.(mp3|flac|wav|ogg|m4a|aac|wma|ape|opus)$', re.I),
     re.compile(r'\.zip$', re.I),
     re.compile(r'^pack-share\.py$', re.I),
     re.compile(r'^\.DS_Store$', re.I),
 ]
 
 # ---- 分享包里必须存在的关键文件（打包后校验） ----
+# 打包循环里若遇文件被占用/OSError 会只打印跳过（不中止），全靠这里的清单兜底判失败。
+# A档收尾补：public/app.js（P4-1 外链 JS，漏了面板白屏）+ server.js 及 music-service.js 硬 require 的全部 lib 模块。
 MUST_HAVE = [
-    'server.js', 'player.py', 'tts.py', 'package.json', 'start.bat',
+    'server.js', 'player.py', 'music_player.py', 'tts.py', 'package.json', 'start.bat',
     'Bili Danmu Bot.exe', 'icon.ico',
     'lib/bilibili.js', 'lib/edge-tts.js', 'lib/azure-tts.js',
-    'public/index.html', 'public/danmaku.html',
+    'lib/sapi.js', 'lib/music-service.js', 'lib/music-command.js', 'lib/music-search.js',
+    'lib/lx-host.js', 'lib/lx-worker.js', 'lib/online-music.js', 'lib/bili-music.js', 'lib/panel-auth.js',
+    'lib/process-supervisor.js', 'lib/connection-registry.js', 'lib/session.js',
+    'lib/ws-gateway.js', 'lib/event-normalizer.js', 'lib/bili-auth.js', 'lib/text-utils.js',
+    'lib/config-rules.js', 'lib/music-perm.js', 'lib/history-poller.js',
+    'lib/music-library.js', 'lib/music-queue.js',
+    'public/index.html', 'public/app.js', 'public/danmaku.html',
     'voices.json', 'voices.azure.json',
     'runtime/node/node.exe',
     'runtime/python/python.exe',
 ]
+
+# app.js 里同步的引擎白名单写法（P4-1 后这段 JS 在 app.js，不在 index.html）：
+# 第1条兜底引擎下拉没有 azure 选项时 localStorage 脏值不能设进去；第2条覆盖初始分支。
+JS_ENGINE_WHITELIST_PAIRS = [
+    ("engine === 'sapi' || engine === 'azure'", "engine === 'sapi'"),
+    ("engine === 'edge' || engine === 'sapi' || engine === 'azure'",
+     "engine === 'edge' || engine === 'sapi'"),
+]
+
+
+def strip_azure_js_engine(js):
+    """从 JS 文本里去掉引擎白名单中的 azure（用于 index.html 内联片段和 public/app.js）"""
+    before = len(js)
+    out = js
+    for old, new in JS_ENGINE_WHITELIST_PAIRS:
+        out = out.replace(old, new)
+    return out, before - len(out)
 
 
 def latest_version():
@@ -90,10 +124,8 @@ def strip_azure_option(html, ver=''):
                    '', html, flags=re.S)
 
     # 2) 引擎白名单去掉 azure（防止 localStorage 脏数据把下拉设成不存在的项）
-    html3 = html2.replace("engine === 'sapi' || engine === 'azure'",
-                          "engine === 'sapi'")
-    html3 = html3.replace("engine === 'edge' || engine === 'sapi' || engine === 'azure'",
-                          "engine === 'edge' || engine === 'sapi'")
+    #    P4-1 后这段主要在 public/app.js，app.js 在 main() 里单独走 strip_azure_js_engine
+    html3, _ = strip_azure_js_engine(html2)
 
     # 3) 版本徽标的 tooltip：**只在它真的还提着 Azure 时**才换掉
     #    原本为什么要换：入口裁了但 tooltip 还写"新增 Azure 官方引擎（48 个中文音色）"，
@@ -131,6 +163,7 @@ def main():
     n_skip = 0
     total_bytes = 0
     azure_cut = 0
+    azure_js_cut = 0
     t0 = time.time()
 
     with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
@@ -154,6 +187,22 @@ def main():
                     z.writestr(arc, cut_src.encode('utf-8'))
                     azure_cut = cut
                     n_files += 1
+                    total_bytes += len(src.encode('utf-8'))
+                    continue
+
+                # P4-1 后面板 JS 在 public/app.js —— 引擎白名单里的 azure 必须裁在 app.js 上，只改 index.html 会落空
+                if rel.replace('\\', '/') == 'public/app.js':
+                    try:
+                        with open(full, encoding='utf-8') as f:
+                            js_src = f.read()
+                        js_cut_src, js_cut = strip_azure_js_engine(js_src)
+                        z.writestr(arc, js_cut_src.encode('utf-8'))
+                        azure_js_cut = js_cut
+                        n_files += 1
+                        total_bytes += len(js_src.encode('utf-8'))
+                    except OSError as e:
+                        print('[!] 跳过（被占用/无权限）: %s (%s)' % (rel, e))
+                        n_skip += 1
                     continue
 
                 try:
@@ -172,7 +221,7 @@ def main():
     print('-' * 60)
     print('写入 %d 个文件 | 跳过 %d 项 | 原始 %.1f MB → 压缩 %.1f MB | 耗时 %.1f 秒'
           % (n_files, n_skip, total_bytes / 1024 / 1024, size_mb, time.time() - t0))
-    print('Azure 引擎入口已从分享包裁掉（减少 %d 字节）' % azure_cut)
+    print('Azure 引擎入口已从分享包裁掉（index.html 减少 %d 字节，app.js 白名单减少 %d 字节）' % (azure_cut, azure_js_cut))
 
     # ---- 校验 ----
     print('')
@@ -212,6 +261,14 @@ def main():
             print('[X] 版本徽标 tooltip 里还写着 Azure（入口已裁，会让人找不着）')
         else:
             print('[OK] 面板无 Azure 入口（本机 index.html 未改动）')
+
+        app_js = z.read(TOP_NAME + '/public/app.js').decode('utf-8')
+        bad_js = [old for old, _ in JS_ENGINE_WHITELIST_PAIRS if old in app_js]
+        if bad_js:
+            ok = False
+            print('[X] app.js 引擎白名单里还残留 azure: %s' % bad_js)
+        else:
+            print('[OK] app.js 引擎白名单无 azure（本机 app.js 未改动）')
 
         # 中文文件名 UTF-8 标志位检查
         cn = [i for i in z.infolist() if not i.filename.isascii()]

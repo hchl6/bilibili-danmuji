@@ -1,40 +1,20 @@
 /**
  * 失败提示 toast 测试（2026-12-09）
  *
- * 从 public/index.html 抽出 escapeHtml + toast，在最小 DOM stub 里跑。
+ * 直接 require public/app.js 模块（P4-3b 起不再抽源码），在最小 DOM stub 里跑。
  * 重点是几条「写错了平时看不出来、出事才发现」的行为：
  *   · 同标题节流（断线重连时不能刷屏把重要的那条淹掉）
  *   · 同屏最多 3 条，超了掐最老的
  *   · **内容必须转义**（错误原因来自服务端/异常 message，可能含 < > " 等，直接插 innerHTML 会被撑破）
  *   · 自动关闭 / 点击关闭 / 关完真的从 DOM 摘掉（不摘 = 提示堆着不走）
  */
-const fs = require('fs');
 const path = require('path');
-const vm = require('vm');
-
-const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-const jsStart = html.indexOf('<script>') + '<script>'.length;
-const jsEnd = html.lastIndexOf('</script>');
-const js = html.slice(jsStart, jsEnd);
 
 let PASS = 0, FAIL = 0;
 const fails = [];
 const ok = (n, d) => { PASS++; console.log(`  PASS  ${n.padEnd(52)} ${d || ''}`); };
 const ng = (n, d) => { FAIL++; fails.push(n); console.log(`  FAIL  ${n.padEnd(52)} ${d || ''}`); };
 const check = (c, n, d) => c ? ok(n, d) : ng(n, d);
-
-function extractFn(name) {
-  const re = new RegExp(`function\\s+${name}\\s*\\([^)]*\\)\\s*\\{`);
-  const m = re.exec(js);
-  if (!m) return null;
-  let i = m.index + m[0].length - 1;
-  let depth = 0;
-  for (; i < js.length; i++) {
-    if (js[i] === '{') depth++;
-    else if (js[i] === '}') { depth--; if (depth === 0) return js.slice(m.index, i + 1); }
-  }
-  return null;
-}
 
 // ============ 最小 DOM / 计时器 stub ============
 function makeEl() {
@@ -57,22 +37,17 @@ function makeEl() {
   return el;
 }
 
+// P4-3b：toast 来自 app.js 模块；替身 Date.now / setTimeout / document 挂到 global
+const app = require(path.join(__dirname, '..', 'public', 'app.js'));
+let ctxSeq = 0;
 function makeCtx(wrap) {
   const timers = [];
-  const ctx = {
-    console,
-    __now: 1000000,
-    __timers: timers,
-    Date: { now: () => ctx.__now },
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-    document: {
-      createElement: () => makeEl(),
-    },
-    $: id => (id === 'toastWrap' ? wrap : null),
-  };
-  vm.createContext(ctx);
-  vm.runInContext(fnSrc, ctx);
-  return ctx;
+  const box = { __now: 1000000 + (ctxSeq++) * 10000000, __timers: timers, toast: (...a) => app.toast(...a) };
+  global.document = { createElement: () => makeEl(), getElementById: id => (id === 'toastWrap' ? wrap : null) };
+  global.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+  global.clearTimeout = () => {};
+  Date.now = () => box.__now;
+  return box;
 }
 
 // 推进到指定毫秒并执行到期的 timer（模拟时间流逝）
@@ -90,20 +65,7 @@ console.log('='.repeat(74));
 console.log('失败提示 toast 测试');
 console.log('='.repeat(74));
 
-// ★常量也必须一起抽★ toast 依赖 TOAST_MS / TOAST_THROTTLE_MS / TOAST_MAX / toastLastAt。
-// 只抽函数会立刻抛 `toastLastAt is not defined` —— const 既不像函数声明那样提升，
-// 也不会挂到 global 上（这点和 var 不同，是这类"抽源码跑测试"最容易栽的地方）。
-const constsSrc = js.split('\n')
-  .filter(l => /^\s*const\s+(TOAST_[A-Z_]+|toastLastAt)\s*=/.test(l))
-  .join('\n');
-const fnSrc = constsSrc + '\n' + (extractFn('escapeHtml') || '') + '\n' + (extractFn('toast') || '');
-check(constsSrc.indexOf('toastLastAt') >= 0 && constsSrc.indexOf('TOAST_MAX') >= 0,
-  'T0a 节流相关常量已一并抽取', constsSrc.replace(/\s+/g, ' ').slice(0, 90));
-check(!!extractFn('escapeHtml') && !!extractFn('toast'), 'T0 escapeHtml / toast 从源码提取成功');
-if (!extractFn('toast')) {
-  console.log('\n结果: PASS ' + PASS + ' / FAIL ' + FAIL);
-  process.exit(1);
-}
+check(typeof app.escapeHtml === 'function' && typeof app.toast === 'function', 'T0 escapeHtml / toast 由 app.js 模块导出');
 
 // ============ A 基本弹出 ============
 console.log('\n[A] 基本弹出与内容');
@@ -175,19 +137,22 @@ try {
 
 // ============ D 异常环境 ============
 console.log('\n[D] 异常环境');
-const ctxNoWrap = {
-  console, __now: 1, __timers: [],
-  Date: { now: () => 1 },
-  setTimeout: () => 0,
-  document: { createElement: () => makeEl() },
-  $: () => null,                     // 容器不存在（比如页面结构被改坏）
-};
-vm.createContext(ctxNoWrap);
 try {
-  vm.runInContext(fnSrc, ctxNoWrap);
-  ctxNoWrap.toast('随便', '什么');
+  global.document = { createElement: () => makeEl(), getElementById: () => null };   // 容器不存在
+  app.toast('随便', '什么');
   ok('T19 容器不存在时不崩（静默跳过）');
 } catch (e) { ng('T19 缺容器防御', e.message); }
+
+// ============ 节流窗口数值边界（替代旧 T0a 常量源码抽取：行为上钉死 5000ms 阈值与 < 比较符） ============
+wrap = makeEl(); ctx = makeCtx(wrap);
+const t20Base = ctx.__now;
+ctx.toast('边界节流专属标题T20', '第1次');
+ctx.__now = t20Base + 4999;
+ctx.toast('边界节流专属标题T20', '第2次');
+check(wrap.children.length === 1, 'T20 同标题过 4999ms（差 1ms 满 5s）仍被节流吞掉');
+ctx.__now = t20Base + 5000;
+ctx.toast('边界节流专属标题T20', '第3次');
+check(wrap.children.length === 2, 'T21 同标题到 5000ms 整立即放行（阈值不是 6s 也不是 <=）');
 
 // ============ 汇总 ============
 console.log('\n' + '='.repeat(74));

@@ -100,7 +100,7 @@
 </div>
 <script>
 (function(){
-  if (window.console && console.info) console.info('danmaku-window v6.2 · dm-2612-09C');
+  if (window.console && console.info) console.info('danmaku-window v6.3 · dm-2612-31A');
   var stage = document.getElementById('stage');
   var listEl = document.getElementById('list');
   var dbg = document.getElementById('dbg');
@@ -216,7 +216,11 @@
 
   function connect(){
     var ws;
-    try { ws = new WebSocket('ws://' + location.host); }
+    // ★v6.3★ 带上 role=display：这是**展示页**（OBS 浏览器源 / 透明窗），不是面板。
+    // 服务端据此把它排除在"还有标签页活着"的判定之外 —— 否则 OBS 小窗一直连着，
+    // 叉掉面板时服务端就不会全停（音乐照放、服务不退）。
+    // 注意：透明窗 overlay 加载的就是本页，所以自动继承这个身份，不用另外改。
+    try { ws = new WebSocket('ws://' + location.host + '/?role=display'); }
     catch(e){ connState = 'WebSocket创建失败'; dbgLog(); return; }
     ws.onopen = function(){ connState = '已连接'; dbgLog(); };
     ws.onmessage = function(e){

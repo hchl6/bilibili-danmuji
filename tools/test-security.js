@@ -169,6 +169,9 @@ function expectDeny(ws, msg, expect) {
         // 才算把"远端能不能替主播刷B站搜索"这件事钉死。
         check(await expectDeny(r.ws, { type: 'musicOnlineSearch', kw: '测试' }, true),
           'A2e 远端 musicOnlineSearch 无口令 → denied（不替主播刷B站搜索）');
+        // ★A 档收尾★ debugEvent 收紧为 auth:'local'：即便主播开 DM_DEBUG 排障，局域网设备也不能注入假弹幕
+        check(await expectDeny(r.ws, { type: 'debugEvent', ev: { type: 'danmaku', text: '远端注入', uid: 999999, uname: 'x', sendtime: 1 } }, true),
+          'A2f 远端 debugEvent（DM_DEBUG 开）→ denied（仅本机可注入）');
         check(await expectDeny(r.ws, { type: 'disconnect', pwd: PASSWORD }, false), 'A2d 远端 disconnect 带对口令 → 放行');
         r.ws.close();
       }

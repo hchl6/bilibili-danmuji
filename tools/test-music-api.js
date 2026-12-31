@@ -266,8 +266,13 @@ function listPyPids() {
   else console.log('全部通过');
   console.log('='.repeat(76));
 
-  // 恢复配置（正常情况下真实 save/ 根本没被碰过，这里是保险）
-  if (cfgBackup) { try { fs.writeFileSync(cfgPath, cfgBackup); } catch (e) {} }
+  // 恢复配置（正常情况下真实 save/ 根本没被碰过，这里是保险）；只有字节真变了才写回，避免无谓刷新 mtime
+  if (cfgBackup) {
+    try {
+      const cur = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath) : null;
+      if (!cur || !cur.equals(cfgBackup)) fs.writeFileSync(cfgPath, cfgBackup);
+    } catch (e) {}
+  }
   // 清掉临时配置目录
   try { fs.rmSync(path.join(ROOT, 'save', 'tmp', '_test-api'), { recursive: true, force: true }); } catch (e) {}
   process.exit(FAIL ? 1 : 0);

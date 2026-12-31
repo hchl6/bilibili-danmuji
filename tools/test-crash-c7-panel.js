@@ -28,30 +28,6 @@ const ok = (n, d) => { PASS++; console.log(`  PASS  ${n.padEnd(48)} ${d || ''}`)
 const ng = (n, d) => { FAIL++; fails.push(n); console.log(`  FAIL  ${n.padEnd(48)} ${d || ''}`); };
 const check = (c, n, d) => c ? ok(n, d) : ng(n, d);
 
-/** 从源码里按括号配平抽出一个具名函数的完整文本 */
-function extractFn(src, name) {
-  const start = src.indexOf('function ' + name + '(');
-  if (start < 0) throw new Error('找不到函数 ' + name);
-  let i = src.indexOf('{', start);
-  let depth = 0, inS = null, inLine = false, inBlock = false;
-  for (; i < src.length; i++) {
-    const c = src[i], n = src[i + 1];
-    if (inLine) { if (c === '\n') inLine = false; continue; }
-    if (inBlock) { if (c === '*' && n === '/') { inBlock = false; i++; } continue; }
-    if (inS) {
-      if (c === '\\') { i++; continue; }
-      if (c === inS) inS = null;
-      continue;
-    }
-    if (c === '/' && n === '/') { inLine = true; i++; continue; }
-    if (c === '/' && n === '*') { inBlock = true; i++; continue; }
-    if (c === '"' || c === "'" || c === '`') { inS = c; continue; }
-    if (c === '{') depth++;
-    else if (c === '}') { depth--; if (depth === 0) return src.slice(start, i + 1); }
-  }
-  throw new Error('函数 ' + name + ' 括号不配平');
-}
-
 /** 造一个够用的假 DOM 元素
  *  ★value 必须用 getter/setter 且强制 String()★
  *  真实的 input.value 是 DOMString：赋 17 读回来是 '17'。
@@ -77,32 +53,25 @@ function makeEl(id) {
   };
 }
 
-const html = fs.readFileSync(INDEX, 'utf8');
-const fnSrc = extractFn(html, 'applyCfg');
-
-// ---------------- 沙箱：把 applyCfg 真实跑起来 ----------------
+// ---------------- P4-3b：require 真模块 + global stub（applyCfg 读 global 的 document/window） ----------------
+const app = require(path.join(ROOT, 'public', 'app.js'));
 const els = new Map();
 const box = {
   $: id => { if (!els.has(id)) els.set(id, makeEl(id)); return els.get(id); },
   document: { activeElement: null },
   window: {},
-  VOICES: ['晓晓(女·普通话)'],
   localStorage: { _d: {}, getItem(k) { return this._d[k] ?? null; }, setItem(k, v) { this._d[k] = String(v); } },
-  renderBlockWords: () => {},
-  syncEngineUI: () => {},
   console,
 };
-box.globalThis = box;
-
-let applyCfg;
-try {
-  applyCfg = vm.runInNewContext(fnSrc + '\n; applyCfg;', box);
-} catch (e) {
-  console.log('  ✗ 抽取或编译 applyCfg 失败：' + e.message);
-  process.exit(1);
-}
-check(typeof applyCfg === 'function', 'P0 applyCfg 已从 index.html 抽出并可执行',
-  typeof applyCfg === 'function' ? '长度 ' + fnSrc.length + ' 字符' : typeof applyCfg);
+box.document.getElementById = id => box.$(id);
+global.document = box.document;
+global.window = box.window;
+global.localStorage = box.localStorage;
+// applyCfg 的两处重 UI 依赖（屏蔽词渲染 / 引擎 UI 同步）在单测里换成空函数（真实实现见 app.js，浏览器零影响）
+app.cfgViewHooks.renderBlockWords = () => {};
+app.cfgViewHooks.syncEngineUI = () => {};
+const applyCfg = app.applyCfg;
+check(typeof applyCfg === 'function', 'P0 applyCfg 由 app.js 模块导出并可直接调用');
 
 // 模拟服务端推来的一份完整 cfg（值都故意与"面板默认"不同，才能看出有没有回写）
 const CFG = {

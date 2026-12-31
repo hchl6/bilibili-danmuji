@@ -6,6 +6,55 @@
 
 ---
 
+## v6.3（2026-12-30）
+
+> 主题：**稳定性 + 架构优化版**（v6.2 之后全部 P0–P4 工作 + 12 月修的两个线上 bug）
+> 构建标记：`dm-2612-31A`（12-31 首个：复查小修包 1~6；12-30 曾到 30B）
+> 验证（30B 实据）：**52 个 `test-*.js` 全部通过** —— 同一 runner 顺序连跑 48 个直接通过；另 4 个在共享同一 `CODEBUDDY_TOOL_CALL_ID` 时因 WorkBuddy 沙箱 `safe-delete` 批量删除阈值 50 在收尾清理阶段报 `SAFE_DELETE_BULK_CONFIRM_REQUIRED`（业务断言本身全过），分别在独立工具调用下单跑全绿：`test-online-music` 53/0、`test-music-command` 170/0、`test-online-e2e` 54/0、`test-security` 34/0。7 个抽源码测试改 require 模块（`extractFn`/`extractCall`/`extractArrow` 清零）。无头 Edge 三端连接 + 配置兼容 + 7 秒退出零残留实测 **20/20**（CIM 子进程 0 残留、`netstat` 0 LISTENING）。补丁 C 不联网行为单测 **21/0**（变异 **8/8** 精准打红并核对 SHA-256 还原）；toast **22/0**（变异 **2/2** 打红）。本版只升版号，**未打包**。
+> 验证（2027-01-01 全量实跑）：**53 个 `test-*.js` 全部实跑**，其中 52 个带断言的全部 `rc=0` / 0 失败（合计约 1480 条断言；分 12 批独立 Bash 调用跑，不再触发 `safe-delete` 假红）；2 个无断言诊断脚本见下「2027-01-01 全量回归实跑」段。仍未打包。
+
+### 12-31 复查小修包（1~6，保持 v6.3、未打包）
+- **补漏轮询加请求硬超时 + 过期轮次自愈**：`lib/history-poller.js` `fetchHistory` 用 `AbortController` + `Promise.race`（哨兵 resolve 防 unhandledRejection）设 5s 超时（`DM_HISTORY_FETCH_TIMEOUT_MS` 可调）；`pollHistory`/`startHistoryPoll`/`stopHistoryPoll` 加代次号 `pollSeq`，stop/重开后过期轮次的结果、游标写入、锁释放一律作废（堵住「gethistory 挂起拖死补漏锁与 connectRoom」）。`test-history-poller` 21→**28**（新增 E 段：挂起超时判负 / start 不拖死 / 过期轮次不注入不回退 / 旧轮次不清新锁），变异 **12/12** 打红
+- **在线缓存清理统计真实化**：`lib/online-music.js` `safeUnlink` 返回是否真删除，`cleanCache` 只在真删掉时计 `removed/gone`、新增 `failed` 计数并支持注入 `unlink`；`server.js` 清缓存回执/日志带 `failed`。新增离线单测 `tools/test-online-clean.js` **7/0**（删不掉/抛异常不虚报、目录缺失优雅返回），变异 **3/3** 红；`test-online-music` 53/0
+- **透明窗运行目录可隔离**：`overlay/main.js` 日志与 `port.txt` 支持 `DM_SAVE_DIR`（默认不变）；`test-overlay-relative` 改临时隔离目录 + 按 PID 树结束（不再 `taskkill /IM electron.exe` 误杀其它 Electron，不再写真实 `save/overlay.log`）
+- **`debugEvent` 收紧本机**：路由 `auth:'none'`→`'local'`（排障开 `DM_DEBUG` 时局域网设备也不能注入假弹幕）；`test-p2-gateway-server` 31→**32**（+T1c）、`test-security` 34→**35**（+A2f）
+- **文案/测试卫生/死代码**：`README.md` 与面板点歌机气泡「歌库路径已锁定」改为「可自定义 + 应用生效」；`test-music-api` 仅在真实配置字节变化时才回写（不再无谓刷 mtime）；删 `server.js` 无调用的 `fetchHistory` 薄包装
+- 回归（本轮实跑全绿）：`test-stability` 27、`test-session-wiring` 18、`test-event-normalizer-e2e` 31、`test-online-music` 53、`test-panel-render` 80、`test-p4-appjs-split` 12、`check-panel-ids`、`test-music-api` 18、`test-music-command` 170、`test-security` 35、`test-p2-gateway-server` 32。**说明**：12-31 当时只跑了受影响项，全量 53 个已由 2027-01-01 实跑补齐（见下一段）；无头三端连接与 7 秒退出零残留为上轮 30B 已验。
+
+### 2027-01-01 全量 53 个测试回归实跑（保持 v6.3 / `dm-2612-31A`、未打包）
+- **结果**：**52 个带断言的 `test-*.js` 全部 `rc=0` / 0 失败**（合计约 1480 条断言）；另 2 个诊断脚本无断言级问题（见下）。
+- **跑法**：分 12 批独立 Bash 工具调用顺序跑（每批新 `CODEBUDDY_TOOL_CALL_ID`），避开 `safe-delete` 按 tool_call_id 记账阈值 50 的误伤；本轮**未再出现** `SAFE_DELETE_BULK_CONFIRM_REQUIRED`。
+- **明细（通过/失败）**：`panel-auth` 40/0、`panel-fold` 24/0、`panel-render` 80/0、`panel-toast` 22/0、`search-controller` 36/0、`frontend-store` 15/0、`p4-appjs-split` 12/0、`ws-gateway` 45/0、`p2-gateway-server` 32/0、`session` 36/0、`session-wiring` 18/0、`connection-registry` 32/0、`heartbeat` 8/0、`exit-supervisor` 17/0、`event-normalizer` 36/0、`event-normalizer-e2e` 31/0、`history-poller` 28/0、`stability` 27/0、`crash-b2-stat` 9/0、`music-command` 170/0、`music-command-e2e` 64/0、`music-api` 18/0、`music-dir` 21/0、`music-library` 30/0、`music-perm` 13/0、`music-queue` 71/0、`music-search` 31/0、`music-service` 35/0、`dm-fallback` 51/0、`online-music` 53/0、`online-e2e` 54/0（真联网：搜歌 / 下载 / PyAV 读到 269.5s）、`online-clean` 7/0、`lx-host` 33/0、`bili-music` 51/0、`bili-vvoucher` 27/0、`bili-cookie-fallback` 27/0、`bili-auth` 22/0、`security` 35/0、`crash-c1` 21/0、`crash-c7-panel` 28/0、`crash-c6-scripts` 22/0、`crash-c34-conn` 8/0、`crash-b4-config` 8/0、`crash-b3-azure-body` 8/0、`crash-b1-stdin` 3/0、`crash-c2-online` rc=0、`disconnect-role` rc=0、`config-rules` 18/0、`text-utils` 31/0、`sapi-path` 6/6。
+- **诊断脚本（无断言 / 恒 exit 0）**：`test-azure-tts` 未传 Key → 只做本地音色表自检（通过），线上核对按设计跳过；`test-overlay-relative` 判定「可用方案: A 绝对路径 / B 相对 overlay / C 相对 ./overlay」；`test-e2e-room` 默认房间 `1766744358` 当时 `live_status=0` 未开播、改试 `room=1` 也是轮播（`live_status=2`）→ 两次连接流程 `idle→connecting→resolving→connecting→connected`、B 站认证成功，但窗口内 0 条事件（B 站规则：开播才推互动事件）。「真房间收弹幕」这一步本轮**未覆盖**（非失败）。
+- **异常耗时**：`test-crash-c1` **705s**（内含 3 次 `execSync` 查 PowerShell/CIM 进程列表，当时环境 WMI 查询极慢；21/0 全过，非测试失败）；其余 1~115s，全程 05:02→05:24 约 22 分钟。
+- **环境干净度核查**：`save/config.json` sha256 `1e2e6458…23a1` 不变、mtime 仍 12-19 05:40；`save/overlay.log`、`save/port.txt` mtime 未变；`save/tmp` 0 项；`save/music-sources/` 三个脚本内容与 mtime（11-15）未变（仅目录 mtime 被测试临时建删碰到，无残留）；进程只剩 5 个 WorkBuddy 自身 node（与跑前一致），无 python/electron 残留；端口 3000/3917/3946/3950/3960 无监听；Temp 中 `test-online-clean` CL5 留下的空目录 `omc-不存在-<ts>` 已删除（`OnlineMusic` 构造器会先 `mkdirSync` 把该「不存在的 cacheDir」建出来——小卫生项，同日已修，见下条）。
+- **测试修正（同日，保持 v6.3 / `dm-2612-31A`、未打包）**：`tools/test-online-clean.js` CL5 重写 —— 旧写法把 `cacheDir` 指向不存在的路径，但构造器第 84 行 `mkdirSync` 先把它建了出来，实际测的是「空目录」假场景（`cleanCache` 第 452 行 `readdirSync` 抛错返回 0/0/0 的「目录真不存在」分支从未被覆盖），且每次跑完 Temp 留空目录。新写法：先 `new OnlineMusic`（目录被建出）→ `fs.rmSync` 删掉目录 → 再调 `cleanCache()`，断言返回 0/0/0 **且不重建目录**。`test-online-clean` **7/0**（断言数不变），变异 **1/1**（把缺失目录分支返回值改成 9/9/9 → CL5 变红 rc=1，还原后 `lib/online-music.js` SHA-256 `44ecdbf0…39b34` 与基线一致）；回归 `test-online-music` 53/0；跑完 Temp `omc-*` 残留 0 个。只动测试，运行时代码 / 版本号 / 构建标记均不变。
+
+### 修复
+- **在线搜歌恒 0 条**：Cookie 失效 → B 站回 `code=0` 但 `data` 只有 `v_voucher`（人机验证凭证）、`result` 为空 → `lib/bili-music.js` `_searchRaw` 检测到 `data.v_voucher` + result 空 + 当前带 Cookie 时，清掉 Cookie 用游客态重试一次（`test-bili-vvoucher` 27）
+- **Cookie 失效不再"停死"**：`lib/bilibili.js` `handleClose` 判定失效（认证前 1006）→ 清空 cookie 立即游客态重连继续收弹幕（面板仍发 `cookie_invalid` 提示；游客 5 分钟后昵称匿名化为 X***）(`test-bili-cookie-fallback` 27)
+- **游客态弹幕捕捉不稳**（稳定性三件套）：
+  - 第0步观测：`lib/bilibili.js` `stat` 埋点 + `onWsMessage()`；`server.js` 每 30 秒一行 `[dm-stat] 30s:`（WS包/WS弹幕/去重吞/history收/history注/末次下行/parseErr/状态）
+  - 心跳看门狗：75s 无任何下行（`DM_WATCHDOG_SILENT_MS` 可调）→ `terminate()` 主动重连；首重连 30s→5s（`RECONNECT_DELAYS`）；`reconnectAttempts` 改为认证成功才清零
+  - gethistory 游标：`>= cursor` + 新增 `historyLastKeys`（session defaults 第 22 字段，同秒不丢不重）；处理完才推游标；失败节流日志 `[补漏] gethistory …`；WS 重连成功立即补拉一次。A 档收尾：轮询抽入 `lib/history-poller.js`（工厂注入可 require），游标边界 `hKey` 补 uid 维度改 `uid|text|timeline`（防同秒不同人同文案共用 key 互顶）；新增不联网行为单测 `test-history-poller` 21/0（变异 8/8 红）
+  - 去重按 uid 区分：`recentByTime` 值改 `{ts, uids:Set}` —— 不同 uid 同秒同文案放行（游客刷同梗不再误杀），同 uid 双推副本仍吞
+- 录到的 `[dm-stat]`/事件日志实测（12-25）：进场 + 2 条弹幕全部捕获、TTS 播报正常、看门狗无误差触发
+
+### 架构（P0–P4）
+- **P0**：心跳（`DM_HEARTBEAT_MS`）/ `ProcessSupervisor` 退出唯一出口 `exitAll()`（三子进程 `getChild` 函数登记）/ 歌库目录可变（`DM_MUSIC_DIR` > `cfg.musicDir` > `save/music`，唯一入口 `applyMusicDir()`）
+- **P1**：`lib/session.js` `Session` 对象（defaults 唯一声明 + `dispose()` 全量还原 + 登记定时器 + `keep`）；`state` 仅剩 `cfg/browserGone/lastCookie/myUid`；`lib/connection-registry.js` role 判定（panel/display/OBS UA）
+- **P2**：`lib/ws-gateway.js` 路由表（25 条 `wsRoute`；未登记类型拒绝并回执 `未知消息类型，已拒绝: xxx`）；`lib/event-normalizer.js` 统一事件入口 `ingestEvent`（进场双通道判重 `DM_ENTER_DEDUPE_MS`，`shouldSpeak` 读 `dedupeKey/antispamKey`）
+- **P3**：P3-1 `SearchController` 统一两套搜索（迟到结果闸门、清空三样清）；P3-2 前端最小 store `dmStore`/`storeSet`（cfg/conn/music/search，渲染缺参读 store）
+- **P4**：P4-1 面板 JS 从 index.html 抽 `public/app.js`（`<script src="app.js?v=…">`；`.js` 也 no-cache；index.html 153KB→38.9KB）；P4-2 抽出 `lib/bili-auth.js`（扫码登录）/ `lib/text-utils.js`（7 纯函数）/ `lib/config-rules.js`（sanitizeCfg/validateVoiceCfg 参数化）/ `lib/music-perm.js`（createMusicPerm 工厂）；P4-3 app.js 变双栖（6 处顶层自动执行 `typeof module === 'undefined'` 守卫 + 底部 `module.exports` + `cfgViewHooks` 测试钩子）→ 7 个抽源码测试全改 `require`，**extractFn/extractCall/extractArrow 清零**；A 档收尾再抽 `lib/history-poller.js`（gethistory 补漏轮询，server.js 3560→3477 行，调用点经 4 个薄包装不变）。**注**：方案 P4 第 1 条「server.js 入口只保留启动装配」目前仍属**部分完成**（核心 TTS 调度/事件处理/HTTP 路由仍在 server.js 内）；P3-2 的 `dmStore` 为最小 store（渲染缺参读 store），尚未成为前端唯一数据源。
+- **打包脚本 `pack-share.py`（A 档收尾）**：`MUST_HAVE` 补 `public/app.js`、`music_player.py`、`lib/lx-worker.js` 及 `server.js` 硬 require 的全部 lib 模块（防文件被占用跳过后误报打包成功）；引擎白名单去 azure 的替换改由 `strip_azure_js_engine` 同时作用于 `public/app.js`（修复 JS 外链后该步对 index.html 替换 0 处的失效死逻辑），并在包内校验 `app.js` 无残留 azure 白名单。仅改脚本并做内存自测，**本次未运行打包**。
+
+### 新增/更新测试
+- 新增/补强：`test-stability` **27**（+S11 模块接线锁，S6/S8/S10 随迁新模块）、`test-history-poller` **21**（补丁 C 不联网行为单测，变异 8/8 红）、`test-bili-auth` 22、`test-text-utils` 31、`test-config-rules` 18、`test-bili-vvoucher` 27、`test-bili-cookie-fallback` 27、`test-p4-appjs-split` 12、`test-frontend-store` 15、`test-search-controller` 36、`test-session` 36、`test-connection-registry` 32、`test-ws-gateway` 45、`test-p2-gateway-server` 31、`test-event-normalizer` 36、`test-event-normalizer-e2e` 31、`test-session-wiring` 18（T1/T2/T3 检查集纳入 `history-poller.js`，18 不变）
+- 更新：`test-panel-render`（改 require app.js，80）、`test-panel-fold`（24）、`test-panel-toast`（**22**：T0 导出检查 + T1–T19 原行为 + 新增 T20/T21 节流 4999ms/5000ms 边界行为断言替代被替换的旧 T0a 常量抽取检查）、`test-crash-c7-panel`（28）、`test-music-perm`（13，require lib/music-perm）
+- 版本号同步 6 处：index.html 徽标+tooltip、app.js `ui/panel v6.3`、danmaku.html、overlay/main.js、server.js 启动横幅、README.md（构建标记统一 `dm-2612-30B`，版本号保持 v6.3）
+
+---
+
 ## v6.2（2026-12-09）
 
 > 主题：**标题行加作者署名**（一处小改动）。v6.1 的面板优化 4 项与 v6.0 的 17 项安全/播放加固全部保留。

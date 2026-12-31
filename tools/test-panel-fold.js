@@ -11,12 +11,8 @@
  */
 const fs = require('fs');
 const path = require('path');
-const vm = require('vm');
 
 const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-const jsStart = html.indexOf('<script>') + '<script>'.length;
-const jsEnd = html.lastIndexOf('</script>');
-const js = html.slice(jsStart, jsEnd);
 
 let PASS = 0, FAIL = 0;
 const fails = [];
@@ -24,19 +20,8 @@ const ok = (n, d) => { PASS++; console.log(`  PASS  ${n.padEnd(52)} ${d || ''}`)
 const ng = (n, d) => { FAIL++; fails.push(n); console.log(`  FAIL  ${n.padEnd(52)} ${d || ''}`); };
 const check = (c, n, d) => c ? ok(n, d) : ng(n, d);
 
-// 按大括号配对精确切出函数（不用正则一把梭，避免嵌套 } 被切断）
-function extractFn(name) {
-  const re = new RegExp(`function\\s+${name}\\s*\\([^)]*\\)\\s*\\{`);
-  const m = re.exec(js);
-  if (!m) return null;
-  let i = m.index + m[0].length - 1;
-  let depth = 0;
-  for (; i < js.length; i++) {
-    if (js[i] === '{') depth++;
-    else if (js[i] === '}') { depth--; if (depth === 0) return js.slice(m.index, i + 1); }
-  }
-  return null;
-}
+// P4-3b：initRightFold 从 app.js 模块导出（不再抽源码）
+const { initRightFold } = require(path.join(__dirname, '..', 'public', 'app.js'));
 
 // ============ 最小 DOM stub ============
 // 只造 initRightFold 真正用到的那几样：getElementById / querySelector(All) /
@@ -78,30 +63,21 @@ function makeStorage(initialObj, throwOnSet) {
 }
 
 function run(cards, storage, hasCol) {
-  const ctx = {
-    console,
-    localStorage: storage,
-    document: {
-      getElementById: id => (hasCol !== false && id === 'colRight'
-        ? { querySelectorAll: () => cards }
-        : null),
-    },
+  // P4-3b：app.js 模块里的 initRightFold 读 global 的 document / localStorage
+  global.localStorage = storage;
+  global.document = {
+    getElementById: id => (hasCol !== false && id === 'colRight'
+      ? { querySelectorAll: () => cards }
+      : null),
   };
-  vm.createContext(ctx);
-  vm.runInContext(fnSrc + '\ninitRightFold();', ctx);
-  return ctx;
+  initRightFold();
 }
 
 console.log('='.repeat(74));
 console.log('右栏折叠分组测试');
 console.log('='.repeat(74));
 
-const fnSrc = extractFn('initRightFold');
-check(!!fnSrc, 'F0 initRightFold 从源码提取成功');
-if (!fnSrc) {
-  console.log('\n结果: PASS ' + PASS + ' / FAIL ' + FAIL);
-  process.exit(1);
-}
+check(typeof initRightFold === 'function', 'F0 initRightFold 由 app.js 模块导出');
 
 // ============ A 初始状态恢复 ============
 console.log('\n[A] 折叠状态恢复（存档 → 界面）');

@@ -23,20 +23,10 @@ const ok = (n, d) => { PASS++; console.log(`  PASS  ${n.padEnd(46)} ${d || ''}`)
 const ng = (n, d) => { FAIL++; fails.push(n); console.log(`  FAIL  ${n.padEnd(46)} ${d || ''}`); };
 const check = (c, n, d) => c ? ok(n, d) : ng(n, d);
 
-/** 从源码里按大括号配对抠出一个具名函数（含 function 头） */
-function extractFn(src, name) {
-  const start = src.indexOf('function ' + name);
-  if (start < 0) throw new Error('源码里找不到函数 ' + name);
-  const i = src.indexOf('{', start);
-  let depth = 0, end = -1;
-  for (let j = i; j < src.length; j++) {
-    const ch = src[j];
-    if (ch === '{') depth++;
-    else if (ch === '}') { depth--; if (depth === 0) { end = j + 1; break; } }
-  }
-  if (end < 0) throw new Error('大括号不配对: ' + name);
-  return src.slice(start, end);
-}
+// P4-3a：musicCanOperate 已搬到 lib/music-perm.js —— 直接 require 真模块（不再抽源码 + new Function）
+const PERM_MOD = path.join(ROOT, 'lib', 'music-perm.js');
+const PERM_SRC = fs.readFileSync(PERM_MOD, 'utf8');
+const { createMusicPerm } = require(PERM_MOD);
 
 /**
  * 造一个可调用的 musicCanOperate。
@@ -45,18 +35,11 @@ function extractFn(src, name) {
  *   isMusicFan    → uid === 123 视为粉丝（其余非粉丝）
  */
 function makeCanOperate(perm) {
-  const fnSrc = extractFn(SRC, 'musicCanOperate');
-  const factory = new Function(
-    'state', 'isMusicAdmin', 'isMusicFan', 'ensureFanFresh', 'FAN_TTL_MS',
-    fnSrc + '\nreturn musicCanOperate;'
-  );
-  return factory(
-    { cfg: { musicPermSkip: perm } },
-    ev => !!ev.isAdmin,
-    ev => Promise.resolve(ev.uid === 123),
-    () => Promise.resolve(),
-    120000
-  );
+  return createMusicPerm({
+    getCfg: () => ({ musicPermSkip: perm }),
+    isMusicAdmin: ev => !!ev.isAdmin,
+    isMusicFan: ev => Promise.resolve(ev.uid === 123),
+  });
 }
 
 const FAN = { uid: 123, uname: '粉丝' };
@@ -101,8 +84,7 @@ console.log('='.repeat(80));
 
   // ============ Q 静态锁：不许把那句省 HTTP 的捷径写回来 ============
   console.log('\n[Q] 静态锁（源码写法）');
-  const fnSrc = extractFn(SRC, 'musicCanOperate');
-  const fnNoComment = fnSrc.replace(/\/\/.*$/gm, '');   // ★先剥注释再判★，注释里写了旧写法会假命中
+  const fnNoComment = PERM_SRC.replace(/\/\/.*$/gm, '');   // ★先剥注释再判★，注释里写了旧写法会假命中（复查 lib/music-perm.js）
 
   check(!/if\s*\(\s*!\s*perm\.fan\s*\)\s*return/.test(fnNoComment),
     'Q1 不存在「!perm.fan 就直接返回 guest 结论」的捷径');
@@ -113,17 +95,19 @@ console.log('='.repeat(80));
   // 面板点歌：必须带 bypass（豁免观众级规则）+ priority 默认 false（排队尾）
   // ★代码块要用"下一个 case"划边界★，不能拿第一个 ws.send 当结尾 ——
   //   那个 ws.send 在开头的「音乐服务未启动」失败分支里，截出来只有 151 字符，后面真正的传参全丢。
-  const enqStart = SRC.indexOf("case 'musicEnqueue'");
-  const enqNext = SRC.indexOf("case 'musicSkip'", enqStart);
+  // P2-1：switch case 已迁移为路由表 wsRoute(...) —— 锚点同步，意图不变
+  const enqStart = SRC.indexOf("wsRoute('musicEnqueue'");
+  const enqNext = SRC.indexOf("wsRoute('musicSkip'", enqStart);
   const enqBlock = enqStart >= 0 ? SRC.slice(enqStart, enqNext > enqStart ? enqNext : enqStart + 2000) : '';
-  check(!!enqBlock, 'Q3 定位到 case musicEnqueue 分支', enqBlock ? enqBlock.length + ' 字符' : '未找到');
+  check(!!enqBlock, 'Q3 定位到 musicEnqueue 路由分支', enqBlock ? enqBlock.length + ' 字符' : '未找到');
   check(/bypass:\s*true/.test(enqBlock),
     'Q4 面板点歌带 bypass:true（不受观众每人上限/冷却拦住）');
   check(/priority:\s*msg\.priority\s*===\s*true/.test(enqBlock),
     'Q5 面板点歌 priority 默认 false（排队尾，不再倒序）');
 
   // 前端必须不再显式插队
-  const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+  const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8')
+    + '\n' + fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');   // P4-1：JS 已外链到 app.js，拼起来等价原来的内嵌页
   const addClickStart = INDEX_HTML.indexOf("$('musicResults').addEventListener('click'");
   const addClickBlock = addClickStart >= 0 ? INDEX_HTML.slice(addClickStart, addClickStart + 400) : '';
   check(!/priority:\s*true/.test(addClickBlock),

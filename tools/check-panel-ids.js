@@ -15,9 +15,7 @@ let m;
 while ((m = idRe.exec(html))) htmlIds.add(m[1]);
 
 // 2) 收集 JS 里 $('xxx') / getElementById('xxx') 的引用
-const jsStart = html.indexOf('<script>');
-const jsEnd = html.lastIndexOf('</script>');
-const js = html.slice(jsStart, jsEnd);
+const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');   // P4-1：JS 已外链
 
 const refs = new Map();   // id -> 首次出现的行号（相对 html）
 const refRe = /\$\('([A-Za-z0-9_\-]+)'\)|getElementById\('([A-Za-z0-9_\-]+)'\)/g;
